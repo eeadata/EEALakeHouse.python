@@ -451,6 +451,71 @@ limit=..., srid=..., workers=..., progress=print)` returns a `GpkgReport` listin
 source, type, SRS and row count. `Catalog.stream_rows(sql, idempotency_key=...)` streams any
 SELECT as Arrow batches the same way.
 
+## Polaris backend (the EEA Lakehouse stack)
+
+Dremio is being replaced by [Apache Polaris](https://polaris.apache.org/) — the
+Iceberg REST catalog of the EEA Lakehouse stack (`eeadata/EEALakeHouse`,
+`local-stack/`). `%catalog`, `%gpkg`, `%dds` and `%ingest` run on either one;
+`EEA_CATALOG_BACKEND` picks it (`polaris` or `dremio`; unset: `polaris` when
+`POLARIS_URI` is set, else `dremio`, so a Dremio kernel keeps working
+unchanged). The commands, their arguments and `%%catalog` stay the same.
+
+**Settings.** The names the JupyterLab kernel receives; in brackets the
+`local-stack/.env` name read when the first is not set (see
+`debugger/.env.example` for all of them):
+
+| Variable | Default | What |
+|---|---|---|
+| `POLARIS_URI` | `http://localhost:<POLARIS_HOST_PORT>/api/catalog` | Iceberg REST base |
+| `POLARIS_CATALOG` [`POLARIS_CATALOG_NAME`] | `eea_lakehouse` | the catalog, and the root of every path |
+| `KEYCLOAK_ACCESS_TOKEN` | — | you: Polaris, the Flight gateway and DDS apply your grants |
+| `POLARIS_CLIENT_ID` / `_SECRET` [`POLARIS_ROOT_CLIENT_ID` / `_SECRET`] | — | `%catalog` only, when there is no user token |
+| `POLARIS_VENDED_CREDENTIALS` | off | per-table storage keys from Polaris |
+| `S3_ENDPOINT` [`POLARIS_CATALOG_S3_ENDPOINT_URL` + `_PORT`], `AWS_REGION` | `localhost:9100`, `us-east-1` | the catalog's object store (RustFS) |
+| `RUSTFS_ACCESS_KEY` / `_SECRET_KEY` [`POLARIS_CATALOG_S3_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY`] | — | static storage key (vended credentials off, or no STS) |
+| `RUSTFS_ROLE_ARN`, `POLARIS_CATALOG_S3_BUCKET`, `POLARIS_INGEST_S3_PREFIX` | `…/eea-datalakehouse`, namespace's bucket, `_ingestion` | `%ingest`'s own keys and staging area |
+| `FLIGHT_HOST` / `FLIGHT_HOST_PORT` | `localhost` / `8815` | Arrow Flight gateway (`%gpkg`) |
+| `DDS_BASE_URL` | — | Document Service (`%dds`, `publish`) |
+
+**What is different on Polaris**
+
+- **Paths** start with the catalog's name instead of `catalog`:
+  `eea_lakehouse.<domain>.<subdomain>.<area>.draft.stations`. A folder is a
+  namespace; a table an Iceberg table or a read-only Parquet table; a view an
+  Iceberg view (its SQL is kept for DuckDB, and for Trino when it reads a table).
+- **SQL** runs in the kernel with DuckDB (`iceberg` extension, the catalog
+  attached as `eea_lakehouse`), as you. Copies cast what Iceberg can't hold
+  (nanosecond timestamps, unsigned integers, geometry as WKB, …).
+- **Wiki and tags** are properties, as the Polaris Navigator keeps them: tags
+  lower case without `#` (`#public` and `public` are the same tag), and folders
+  can be tagged too.
+- **`publish`** pushes each `#public` view through the Document Service to
+  `<namespace path>/<view>/` in the public store (you must be a publisher). It
+  is not all or nothing — an error names the views already published — and
+  `partition_by` / `overwrite=False` are not available.
+- **`%gpkg`** reads the rows through the Arrow Flight gateway.
+- **`%dds`** signs in with your Keycloak token and stores under the namespace's
+  path without the catalog name (`eea_lakehouse.water.bwd` → `water/bwd/`).
+- **`%ingest`** uploads the files to the catalog's object store — with your
+  own temporary keys from RustFS STS when available, else the static key (the
+  commit report says so) — then `table_format` decides the table:
+
+  ```python
+  # "iceberg" (default): staged, loaded into an Iceberg table (Parquet, CSV or JSON), staging removed
+  %ingest ingest(folder="./bw_2026", target_catalog_path="water.bwd.draft", data_format="csv",
+                 csv_options={"delimiter": ";"})
+  # "parquet": kept as they are, registered as a read-only table; sub_path adds a sub-folder
+  %ingest ingest(folder="./bw_2026", target_catalog_path="water.bwd.reference", data_format="parquet",
+                 table_format="parquet", table_name="water_temperature", sub_path="2026")
+  %ingest commit
+  %ingest promote("eea_lakehouse.water.bwd.reference.water_temperature")   # Parquet -> Iceberg, in place
+  ```
+
+  `conflict_mode` is `fail`, `append` or `replace`; the target namespace must
+  exist. `intent`, `upload_mode`, `parallelism`, `multipart` and
+  `table_definition` belong to the Document Service pipeline and are ignored
+  (the commit report's notes say so).
+
 ## Notebook facade (`%catalog` / `%ingest`)
 
 For interactive use in JupyterLab, `eea_datalakehouse.notebook` registers two line magics
@@ -597,6 +662,17 @@ context itself — raises `CatalogSessionError` if none is set yet:
 | `catalog/rest.py` | `CatalogRestClient` — Dremio's native `/api/v3/catalog` for folders, wiki, and tags (none of which have a SQL/Flight equivalent) |
 | `catalog/retry_state.py` | persisted memory of stalled attempts, for `retry_pending()` |
 | `catalog/errors.py` | `CatalogOperationError`, `EngineStartingError` |
+| `catalog/backend.py` | `CatalogBackend` — the operations `CatalogSession` needs, implemented by `Catalog` (Dremio) and `PolarisCatalog` |
+| `catalog/settings.py` | `EEA_CATALOG_BACKEND` and each backend's settings from the environment (kernel names, `local-stack/.env` fallbacks) |
+| `catalog/layout.py` | the dataflow folder layout both backends share (`draft`, `versions`, `reference`, `#public`) |
+| `catalog/dremio_publish.py` | Dremio's `publish`: `#public` views to the public S3 source, with backups and rollback |
+| `catalog/polaris.py` | `PolarisCatalog` — every `%catalog` verb on Polaris |
+| `catalog/polaris_rest.py` | `PolarisRestClient` — Iceberg REST (namespaces, tables, views, properties) and Polaris generic tables |
+| `catalog/duckdb_engine.py` | `DuckDbEngine` — the kernel's DuckDB with the Polaris catalog attached |
+| `catalog/object_store.py` | `ObjectStore` / `s3_credentials` — the catalog's RustFS from the kernel (the user's STS keys, else the static key) |
+| `catalog/dds_public.py` | `PublicDataClient` — the Document Service's public data store, for `publish` on Polaris |
+| `geopackage/flight_source.py` | `FlightSource` — `%gpkg` rows from Polaris over the Arrow Flight gateway |
+| `dds_ingestion/polaris_ingest.py` | `PolarisIngest` / `promote` — `%ingest` on Polaris: upload, then an Iceberg or a read-only Parquet table |
 
 ## Development
 
