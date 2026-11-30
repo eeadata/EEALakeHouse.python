@@ -119,6 +119,8 @@ class PolarisSettings:
     - ``role_arn``: ``RUSTFS_ROLE_ARN``; ``arn:aws:iam:::role/eea-datalakehouse``.
     - ``flight_host``/``flight_port``: ``FLIGHT_HOST``/``FLIGHT_HOST_PORT``;
       ``localhost``/``8815``.
+    - ``dds_base_url``: ``DDS_BASE_URL`` — the Document Service, which `publish`
+      sends public files through.
 
     The user's own identity, ``KEYCLOAK_ACCESS_TOKEN``, is not stored here —
     see `user_token`, read on every request.
@@ -138,6 +140,7 @@ class PolarisSettings:
     role_arn: str = DEFAULT_ROLE_ARN
     flight_host: str = "localhost"
     flight_port: int = DEFAULT_FLIGHT_PORT
+    dds_base_url: str = ""
 
     @property
     def root(self) -> str:
@@ -188,4 +191,5 @@ class PolarisSettings:
             role_arn=_get(env, "RUSTFS_ROLE_ARN") or DEFAULT_ROLE_ARN,
             flight_host=_get(env, "FLIGHT_HOST") or "localhost",
             flight_port=port,
+            dds_base_url=_get(env, "DDS_BASE_URL").rstrip("/"),
         )

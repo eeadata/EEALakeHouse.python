@@ -14,13 +14,17 @@ through `DuckDbEngine`, in this kernel, as the signed-in user.
 from __future__ import annotations
 
 import re
+import tempfile
 from collections.abc import Iterable, Sequence
-from typing import Any, Literal, NoReturn
+from pathlib import Path
+from typing import Any, Literal
 
 from . import operations
 from .backend import Partitions, PublishOutcome
+from .dds_public import PublicDataClient
 from .duckdb_engine import DuckDbEngine, quote_identifier, quote_literal
 from .errors import CatalogAuthError, CatalogOperationError
+from .layout import NOT_PUBLISHED, PUBLIC_TAG
 from .operations import TableInfo, VersionResult
 from .polaris_rest import PARQUET_FORMAT, PolarisHttpError, PolarisRestClient
 from .settings import PolarisSettings
@@ -116,6 +120,9 @@ def _snapshot_rows(metadata: dict[str, Any]) -> int | None:
 # The property a view registered here keeps its source path in.
 VIEW_SOURCE_PROPERTY = "eea.source"
 
+# The one file publish writes into a view's public folder.
+PUBLISHED_FILE = "data.parquet"
+
 # DuckDB types an Iceberg table can't hold, and what to cast them to.
 _ICEBERG_CASTS = {
     "TINYINT": "INTEGER",
@@ -203,10 +210,12 @@ class PolarisCatalog:
         *,
         rest: PolarisRestClient | None = None,
         engine: DuckDbEngine | None = None,
+        public: PublicDataClient | None = None,
     ) -> None:
         self._settings = settings
         self.rest = rest or PolarisRestClient(settings)
         self.engine = engine or DuckDbEngine(settings)
+        self._public = public
 
     def __repr__(self) -> str:
         return f"PolarisCatalog(uri={self._settings.uri!r}, catalog={self.root!r})"
@@ -218,6 +227,8 @@ class PolarisCatalog:
     def close(self) -> None:
         self.engine.close()
         self.rest.close()
+        if self._public is not None:
+            self._public.close()
 
     # -- paths ----------------------------------------------------------------
 
@@ -929,19 +940,51 @@ class PolarisCatalog:
             )
         return copies, from_views, skipped, target_exists, folder_exists
 
-    # -- not on Polaris yet (next steps of the migration) ----------------------------
+    # -- publish ---------------------------------------------------------------------------
+    # Through the Document Service's public data store: each #public view's rows are
+    # written to one Parquet file here and pushed into the view's own public folder
+    # (<namespace…>/<view>/ — the folder DDS would give a table of that name),
+    # replacing the file an earlier publish put there.
 
-    def _not_yet(self, verb: str) -> NoReturn:
-        raise CatalogOperationError(
-            f"{verb} is not available on the Polaris backend yet — set "
-            "EEA_CATALOG_BACKEND=dremio to run it on Dremio"
-        )
+    @property
+    def public(self) -> PublicDataClient:
+        """The Document Service's public-data client (built on first use)."""
+        if self._public is None:
+            self._public = PublicDataClient(self._settings.dds_base_url)
+        return self._public
+
+    def public_folder(self, path: str) -> str:
+        """The public folder of `path`: its parts below the root joined by "/"."""
+        return "/".join(self.parts(path))
 
     def publish_target(self, area: str) -> str:
-        return f"the public data store ({area})"
+        return f"the public data store ({self.public_folder(area)}/…)"
 
     def check_publish(self, area: str, partitions: Partitions, *, idempotency_key: str) -> None:
-        self._not_yet("publish")
+        if partitions:
+            raise CatalogOperationError(
+                "partition_by is not available on Polaris: each view is published as one "
+                "Parquet file through the Document Service"
+            )
+
+    def _public_views(self, area: str, notes: list[str]) -> list[str]:
+        """The views `publish_dataflow` publishes: tagged #public, under `area` but
+        outside its draft, versions and reference folders."""
+        internal = tuple(f"{area}.{folder}." for folder in NOT_PUBLISHED)
+        views: list[str] = []
+        for path, kind in self.list_dataset_kinds(area):
+            if kind != "VIEW" or path.startswith(internal):
+                continue
+            tags = self.gettagsfrom(path, idempotency_key="publish")
+            if PUBLIC_TAG.lstrip("#") not in tags:
+                notes.append(f"skipped {path!r}: no {PUBLIC_TAG} tag")
+                continue
+            views.append(path)
+        if not views:
+            raise CatalogOperationError(
+                f"{area!r} has no views tagged {PUBLIC_TAG!r} — run update_latest_release first"
+            )
+        return views
 
     def publish_dataflow(
         self,
@@ -952,4 +995,43 @@ class PolarisCatalog:
         idempotency_key: str,
         notes: list[str],
     ) -> PublishOutcome:
-        self._not_yet("publish")
+        """Publish every #public view of the dataflow `area` — see the section
+        comment above. Not all-or-nothing: a failure stops the run, and the error
+        names the views already published (those stay published). A publish can't
+        be undone, so every published view counts as replaced."""
+        self.check_publish(area, partitions, idempotency_key=idempotency_key)
+        if not overwrite:
+            raise CatalogOperationError(
+                "overwrite=False is not available on Polaris: what is already public can't be "
+                "checked from here, and publishing replaces each view's file"
+            )
+        views = self._public_views(area, notes)
+        client = self.public
+        published: list[str] = []
+        with tempfile.TemporaryDirectory(prefix="eea-publish-") as tmp:
+            for number, view in enumerate(views, start=1):
+                folder = self.public_folder(view)
+                local = Path(tmp) / str(number) / PUBLISHED_FILE
+                local.parent.mkdir()
+                try:
+                    self.engine.execute(
+                        f"COPY (SELECT * FROM {self.source_sql(view)}) TO "
+                        f"{quote_literal(str(local))} (FORMAT parquet, COMPRESSION zstd)"
+                    )
+                    result = client.push_files(folder, [local])
+                except Exception as exc:
+                    done = ", ".join(repr(v) for v in published) or "none"
+                    raise CatalogOperationError(
+                        f"publishing {view!r} failed: {exc}; already published (not undone): {done}"
+                    ) from exc
+                finally:
+                    local.unlink(missing_ok=True)
+                published.append(view)
+                rows = result.get("rows")
+                where = result.get("url") or f"{folder}/"
+                notes.append(
+                    f"published {view!r} to {where}"
+                    + (f" ({rows} rows)" if rows is not None else "")
+                )
+        return len(published), lambda: None
+

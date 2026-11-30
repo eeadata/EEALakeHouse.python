@@ -156,18 +156,6 @@ def test_session_use_of_a_missing_path() -> None:
         CatalogSession(catalog).use(f"{AREA}.nope")
 
 
-def test_verbs_not_ported_yet_say_so() -> None:
-    catalog, _ = _catalog(_bwd())
-    with pytest.raises(CatalogOperationError, match="not available on the Polaris backend yet"):
-        catalog.publish_dataflow(
-            "eea_lakehouse.water.bathing.bwd",
-            overwrite=True,
-            partitions=(),
-            idempotency_key="k",
-            notes=[],
-        )
-
-
 def test_magic_builds_a_polaris_session(monkeypatch: pytest.MonkeyPatch) -> None:
     from eea_datalakehouse.notebook import magics
 
