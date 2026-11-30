@@ -56,23 +56,21 @@ class Gateway(flight.FlightServerBase):  # type: ignore[misc]
         return flight.RecordBatchStream(self.tables[sql])
 
 
-def _wait_until_serving(port: int, seconds: float = 10.0) -> None:
-    """Block until the test server answers (a refused sign-in counts): the thread
-    may not be serving yet when the first test call is made."""
+def _serving(port: int, seconds: float) -> bool:
+    """Whether the test server answers within `seconds` (a refused sign-in counts)."""
     deadline = time.monotonic() + seconds
-    while True:
+    while time.monotonic() < deadline:
         client = flight.FlightClient(f"grpc://127.0.0.1:{port}")
         try:
             list(client.list_actions())
-            return
+            return True
         except flight.FlightUnauthenticatedError:
-            return
+            return True
         except flight.FlightUnavailableError:
-            if time.monotonic() > deadline:
-                raise
             time.sleep(0.05)
         finally:
             client.close()
+    return False
 
 
 @pytest.fixture
@@ -88,20 +86,25 @@ def gateway() -> Iterator[Gateway]:
             "srid": [4326, 4326],
         }
     )
-    server = Gateway(
-        {
-            'SELECT * FROM "eea_lakehouse"."water.bwd"."stations"': stations,
-            'SELECT * FROM "eea_lakehouse"."water.bwd"."stations" LIMIT 1': stations.slice(0, 1),
-            'SELECT * FROM (SELECT 1 AS "n") LIMIT 1': pa.table({"n": [1]}),
-            'SELECT * FROM (SELECT 1 AS "n")': pa.table({"n": [1]}),
-            'SELECT * FROM "eea_lakehouse"."water.bwd"."empty"': pa.table(
-                {"id": pa.array([], pa.int64())}
-            ),
-        }
-    )
-    thread = threading.Thread(target=server.serve, daemon=True)
-    thread.start()
-    _wait_until_serving(server.port)
+    tables = {
+        'SELECT * FROM "eea_lakehouse"."water.bwd"."stations"': stations,
+        'SELECT * FROM "eea_lakehouse"."water.bwd"."stations" LIMIT 1': stations.slice(0, 1),
+        'SELECT * FROM (SELECT 1 AS "n") LIMIT 1': pa.table({"n": [1]}),
+        'SELECT * FROM (SELECT 1 AS "n")': pa.table({"n": [1]}),
+        'SELECT * FROM "eea_lakehouse"."water.bwd"."empty"': pa.table(
+            {"id": pa.array([], pa.int64())}
+        ),
+    }
+    # Now and then an in-process Flight server starts without ever serving (seen as
+    # "connection refused" for its whole life): start another one rather than fail.
+    for _ in range(3):
+        server = Gateway(tables)
+        threading.Thread(target=server.serve, daemon=True).start()
+        if _serving(server.port, seconds=3.0):
+            break
+        server.shutdown()
+    else:
+        pytest.fail("the test Flight server never answered")
     yield server
     server.shutdown()
 

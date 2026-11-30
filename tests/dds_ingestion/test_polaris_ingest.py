@@ -524,3 +524,34 @@ def test_a_new_parquet_table_refuses_stray_files_at_its_location(
 
     _ingest(catalog, _folder(tmp_path), bucket, conflict_mode="replace", **args).run()
     assert _files(bucket) == ["lake/catalog/water/bwd/temps/2026/a.parquet"]
+
+
+def test_with_the_users_own_keys_staging_is_inside_the_namespace(
+    tmp_path: Path, bucket: Path
+) -> None:
+    """Found against the live stack: a user's RustFS keys may write only below the
+    namespaces they have grants on, not the shared staging prefix."""
+    catalog, _, engine = _setup()
+
+    def own_keys(job: PolarisIngest) -> S3Credentials:
+        return S3Credentials("uak", "usk", "ust", source="sts")
+
+    job = _ingest(catalog, _folder(tmp_path), bucket)
+    job._credentials = lambda: own_keys(job)  # type: ignore[method-assign]  # noqa: SLF001
+    job.run()
+
+    secret = next(s for s in engine.sql if "SECRET" in s)
+    assert re.search(
+        r"SCOPE 's3://lake/catalog/water/bwd/_ingestion/service-\d{8}T\d{6}Z-\w+/a/'\)$", secret
+    )
+    assert "SESSION_TOKEN 'ust'" in secret
+    assert _files(bucket) == []  # staged files removed
+
+
+def test_a_bucket_the_keys_may_not_inspect_counts_as_there() -> None:
+    class Refusing:
+        def get_file_info(self, path: str) -> Any:
+            raise OSError("AWS Error ACCESS_DENIED during HeadBucket operation")
+
+    store = ObjectStore(SETTINGS, S3Credentials("a", "b"), filesystem=Refusing())
+    assert store.bucket_exists("s3://lakehouse/x/") is True

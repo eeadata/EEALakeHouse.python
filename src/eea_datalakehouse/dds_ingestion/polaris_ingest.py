@@ -318,11 +318,19 @@ class PolarisIngest:
             return self._run_iceberg(plan)
         return self._run_parquet(plan)
 
-    def _staging_url(self, namespace: Sequence[str], table: str) -> str:
+    def _staging_url(self, namespace: Sequence[str], table: str, creds: S3Credentials) -> str:
+        """Where the files wait before they are loaded. With the user's own keys
+        (STS), inside the target namespace's folder — the only place those keys may
+        write: ``<namespace location>/_ingestion/<user>-<run>/<table>/``. With the
+        shared key, the stack's staging area: ``s3://<bucket>/<POLARIS_INGEST_S3_PREFIX>/
+        <user>/<run>/<table>/``."""
         settings = self._catalog.settings
-        bucket = settings.ingest_bucket or split_url(self.namespace_location(namespace))[0]
         user = to_eea_identifier(token_username(self._token_provider()) or "service") or "service"
         run = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3)
+        if creds.source == "sts":
+            location = self.namespace_location(namespace)
+            return f"{location}/{settings.ingest_prefix}/{user}-{run}/{table}/"
+        bucket = settings.ingest_bucket or split_url(self.namespace_location(namespace))[0]
         return f"s3://{bucket}/{settings.ingest_prefix}/{user}/{run}/{table}/"
 
     def _run_iceberg(self, plan: _Plan) -> PolarisIngestOutcome:
@@ -330,7 +338,7 @@ class PolarisIngest:
         target = catalog.path_of([*plan.namespace, plan.table])
         creds = self._credentials()
         store = self._store(creds)
-        staging = self._staging_url(plan.namespace, plan.table)
+        staging = self._staging_url(plan.namespace, plan.table, creds)
         self._progress(f"uploading {len(plan.specs)} file(s) to {staging}")
         urls: list[str] = []
         try:
@@ -490,13 +498,13 @@ class PolarisIngest:
             + (f"(exists as {plan.existing}; {self.conflict_mode})" if plan.existing else "(new)"),
         )
         try:
+            creds = self._credentials()
+            store = self._store(creds)
             where = (
-                self._staging_url(plan.namespace, plan.table)
+                self._staging_url(plan.namespace, plan.table, creds)
                 if self.table_format == "iceberg"
                 else f"{self.namespace_location(plan.namespace)}/{plan.table}/"
             )
-            creds = self._credentials()
-            store = self._store(creds)
             if not store.bucket_exists(where):
                 report(
                     False,

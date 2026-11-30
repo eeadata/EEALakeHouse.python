@@ -182,6 +182,12 @@ class ObjectStore:
         try:
             return bool(self._fs.get_file_info(bucket).type != pafs.FileType.NotFound)
         except OSError as exc:
+            # Keys limited to some prefixes (a user's own) may not ask about the bucket
+            # itself: refused means it is there, just not for this question.
+            if any(
+                word in str(exc) for word in ("ACCESS_DENIED", "AccessDenied", "Forbidden", "403")
+            ):
+                return True
             raise CatalogOperationError(f"could not check the bucket {bucket!r}: {exc}") from exc
 
     def list(self, prefix_url: str) -> list[StoredFile]:
