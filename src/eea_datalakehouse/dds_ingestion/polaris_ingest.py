@@ -390,6 +390,16 @@ class PolarisIngest:
         folder_url = f"{location}{self.sub_path}/" if self.sub_path else location
         creds = self._credentials()
         store = self._store(creds)
+        registered = plan.existing == "parquet"
+        # A new read-only table is everything under its location: files already there
+        # (e.g. an earlier table dropped without purging its files) would become rows.
+        strays = [] if registered else store.list(location)
+        if strays and self.conflict_mode != "replace":
+            raise CatalogOperationError(
+                f"{location} already holds {len(strays)} file(s) that belong to no table "
+                f"(e.g. {strays[0].url}) — they would become part of it: pass "
+                "conflict_mode='replace' to remove them first, or pick another table_name"
+            )
         present = store.list(folder_url)
         if present and self.conflict_mode == "fail":
             raise CatalogOperationError(
@@ -409,11 +419,10 @@ class PolarisIngest:
             action = "appended"  # more files, or a new sub-folder, in the same table
         else:
             action = "created"
-        registered = plan.existing == "parquet"
         if plan.existing == "table" and self.conflict_mode == "replace":
             catalog._drop(plan.namespace, plan.table, "table")  # noqa: SLF001 — same package
-        if self.conflict_mode == "replace" and present:
-            store.delete([f.url for f in present])
+        if self.conflict_mode == "replace" and (present or strays):
+            store.delete(sorted({f.url for f in [*present, *strays]}))
         created_registration = False
         if not registered:
             # Registered first: Polaris checks the caller may write here before

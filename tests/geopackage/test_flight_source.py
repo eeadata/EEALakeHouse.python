@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -21,6 +22,7 @@ from eea_datalakehouse.catalog.polaris_rest import PolarisRestClient
 from eea_datalakehouse.catalog.settings import PolarisSettings
 from eea_datalakehouse.geopackage.controller import DremioSource, GpkgController, open_source
 from eea_datalakehouse.geopackage.flight_source import FlightSource
+from eea_datalakehouse.geopackage.polaris_source import DuckDbSource
 
 AREA = "eea_lakehouse.water.bwd"
 TOKEN = "user-jwt"
@@ -167,8 +169,11 @@ def test_an_unreachable_gateway() -> None:
         list(source.batches("SELECT 1"))
 
 
-def test_open_source_picks_flight_on_polaris() -> None:
-    assert isinstance(open_source(_catalog()), FlightSource)
+def test_open_source_picks_flight_when_a_gateway_is_configured() -> None:
+    catalog = _catalog()
+    assert isinstance(open_source(catalog), DuckDbSource)  # FLIGHT_HOST empty
+    catalog._settings = replace(catalog.settings, flight_host="flight")  # noqa: SLF001
+    assert isinstance(open_source(catalog), FlightSource)
     assert isinstance(open_source(object()), DremioSource)
 
 

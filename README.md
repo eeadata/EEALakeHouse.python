@@ -474,7 +474,7 @@ unchanged). The commands, their arguments and `%%catalog` stay the same.
 | `S3_ENDPOINT` [`POLARIS_CATALOG_S3_ENDPOINT_URL` + `_PORT`], `AWS_REGION` | `localhost:9100`, `us-east-1` | the catalog's object store (RustFS) |
 | `RUSTFS_ACCESS_KEY` / `_SECRET_KEY` [`POLARIS_CATALOG_S3_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY`] | — | static storage key (vended credentials off, or no STS) |
 | `RUSTFS_ROLE_ARN`, `POLARIS_CATALOG_S3_BUCKET`, `POLARIS_INGEST_S3_PREFIX` | `…/eea-datalakehouse`, namespace's bucket, `_ingestion` | `%ingest`'s own keys and staging area |
-| `FLIGHT_HOST` / `FLIGHT_HOST_PORT` | `localhost` / `8815` | Arrow Flight gateway (`%gpkg`) |
+| `FLIGHT_HOST` / `FLIGHT_HOST_PORT` | empty / `8815` | Arrow Flight gateway (`%gpkg`); empty: `%gpkg` reads through the kernel's DuckDB |
 | `DDS_BASE_URL` | — | Document Service (`%dds`, `publish`) |
 | `LAKEHOUSE_CA_FILE` [`TRINO_CA_FILE`] | the system's CAs | CA of the stack's HTTPS gateway (Polaris, DuckDB and DDS behind it) |
 
@@ -494,7 +494,9 @@ unchanged). The commands, their arguments and `%%catalog` stay the same.
   `<namespace path>/<view>/` in the public store (you must be a publisher). It
   is not all or nothing — an error names the views already published — and
   `partition_by` / `overwrite=False` are not available.
-- **`%gpkg`** reads the rows through the Arrow Flight gateway.
+- **`%gpkg`** reads the rows through the Arrow Flight gateway (`FLIGHT_HOST`, as
+  you) — or, with `FLIGHT_HOST` empty, through the kernel's own DuckDB, signed in as
+  `%catalog` is.
 - **`%dds`** signs in with your Keycloak token and stores under the namespace's
   path without the catalog name (`eea_lakehouse.water.bwd` → `water/bwd/`).
 - **`%ingest`** uploads the files to the catalog's object store — with your

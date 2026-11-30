@@ -504,3 +504,23 @@ def test_diagnose_reports_a_missing_bucket(
     session.ingest(_folder(tmp_path), "water.bwd", data_format="parquet")
     session.diagnose()
     assert "✗ storage: the bucket of s3://no_such_bucket/" in capsys.readouterr().out
+
+
+def test_a_new_parquet_table_refuses_stray_files_at_its_location(
+    tmp_path: Path, bucket: Path
+) -> None:
+    """Found against the live stack: files of an earlier table dropped without purge
+    were silently read as part of a new read-only table."""
+    catalog, rest, _ = _setup()
+    stray = bucket / "lake/catalog/water/bwd/temps/data/old.parquet"
+    stray.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"id": [9]}), stray)
+    args = {"table_format": "parquet", "table_name": "temps", "sub_path": "2026"}
+
+    with pytest.raises(CatalogOperationError, match="belong to no table"):
+        _ingest(catalog, _folder(tmp_path), bucket, **args).run()
+    assert (("water", "bwd"), "temps") not in rest.generic  # nothing registered
+    assert _files(bucket) == ["lake/catalog/water/bwd/temps/data/old.parquet"]
+
+    _ingest(catalog, _folder(tmp_path), bucket, conflict_mode="replace", **args).run()
+    assert _files(bucket) == ["lake/catalog/water/bwd/temps/2026/a.parquet"]

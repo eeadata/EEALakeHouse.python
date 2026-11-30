@@ -138,8 +138,8 @@ class PolarisSettings:
     - ``ingest_bucket``: ``POLARIS_CATALOG_S3_BUCKET``; the target namespace's bucket.
     - ``ingest_prefix``: ``POLARIS_INGEST_S3_PREFIX``; ``_ingestion``.
     - ``role_arn``: ``RUSTFS_ROLE_ARN``; ``arn:aws:iam:::role/eea-datalakehouse``.
-    - ``flight_host``/``flight_port``: ``FLIGHT_HOST``/``FLIGHT_HOST_PORT``;
-      ``localhost``/``8815``.
+    - ``flight_host``/``flight_port``: ``FLIGHT_HOST``/``FLIGHT_HOST_PORT``; empty
+      (``%gpkg`` then reads through the kernel's DuckDB) / ``8815``.
     - ``dds_base_url``: ``DDS_BASE_URL`` — the Document Service, which `publish`
       sends public files through.
     - ``ca_file``: ``LAKEHOUSE_CA_FILE`` (``TRINO_CA_FILE``) — the CA of the stack's
@@ -161,7 +161,7 @@ class PolarisSettings:
     ingest_bucket: str = ""
     ingest_prefix: str = DEFAULT_INGEST_PREFIX
     role_arn: str = DEFAULT_ROLE_ARN
-    flight_host: str = "localhost"
+    flight_host: str = ""
     flight_port: int = DEFAULT_FLIGHT_PORT
     dds_base_url: str = ""
     ca_file: str | None = None
@@ -173,7 +173,13 @@ class PolarisSettings:
 
     @property
     def flight_location(self) -> str:
-        return f"grpc://{self.flight_host}:{self.flight_port}"
+        return f"grpc://{self.flight_host or 'localhost'}:{self.flight_port}"
+
+    @property
+    def flight_configured(self) -> bool:
+        """Whether ``FLIGHT_HOST`` names an Arrow Flight gateway. Without one,
+        ``%gpkg`` reads through the kernel's own DuckDB instead."""
+        return bool(self.flight_host)
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> PolarisSettings:
@@ -213,7 +219,7 @@ class PolarisSettings:
             ingest_bucket=_get(env, "POLARIS_CATALOG_S3_BUCKET"),
             ingest_prefix=_get(env, "POLARIS_INGEST_S3_PREFIX").strip("/") or DEFAULT_INGEST_PREFIX,
             role_arn=_get(env, "RUSTFS_ROLE_ARN") or DEFAULT_ROLE_ARN,
-            flight_host=_get(env, "FLIGHT_HOST") or "localhost",
+            flight_host=_get(env, "FLIGHT_HOST"),
             flight_port=port,
             dds_base_url=_get(env, "DDS_BASE_URL").rstrip("/"),
             ca_file=lakehouse_ca_file(env),

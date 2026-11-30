@@ -12,18 +12,14 @@ Every stream opens its own client, so tables read at once don't share one
 connection. The gateway has no shared identity to fall back on: without
 ``KEYCLOAK_ACCESS_TOKEN`` there is nothing to read with.
 
-The listing and the column types come from the Polaris catalog (`PolarisCatalog`,
-as `%catalog list()`/`schema()`); the SELECT is the catalog's own
-(`PolarisCatalog.source_sql`), so a view is read through its stored SQL and a
-read-only Parquet table through ``read_parquet`` — the gateway attaches the
-catalog under the same name.
+The listing, the column types and the SELECT come from `PolarisSource` (see
+``polaris_source.py``) — the gateway attaches the catalog under the same name, so
+the catalog's own SQL runs there unchanged.
 """
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Callable, Iterator
-from types import TracebackType
 from typing import Any
 
 import pyarrow as pa
@@ -32,6 +28,7 @@ import pyarrow.flight as flight
 from ..catalog.errors import CatalogAuthError, CatalogOperationError
 from ..catalog.polaris import PolarisCatalog
 from ..catalog.settings import user_token
+from .polaris_source import PolarisSource
 
 
 def _gateway_message(exc: Exception) -> str:
@@ -46,7 +43,7 @@ def _client(location: str) -> Any:
     return flight.FlightClient(location)
 
 
-class FlightSource:
+class FlightSource(PolarisSource):
     """A :class:`~.controller.DatasetSource` over Polaris and the Flight gateway.
 
     `location` defaults to the catalog settings' ``FLIGHT_HOST``/``FLIGHT_HOST_PORT``;
@@ -60,39 +57,13 @@ class FlightSource:
         token_provider: Callable[[], str | None] = user_token,
         client: Callable[[str], Any] = _client,
     ) -> None:
-        self._catalog = catalog
+        super().__init__(catalog)
         self._location = location or catalog.settings.flight_location
         self._token_provider = token_provider
         self._client = client
 
     def __repr__(self) -> str:
         return f"FlightSource(location={self._location!r})"
-
-    def __enter__(self) -> FlightSource:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        self.close()
-
-    def close(self) -> None:
-        """Nothing is kept open between streams."""
-
-    def datasets(self, path: str) -> list[tuple[str, str]]:
-        return self._catalog.list_dataset_kinds(path)
-
-    def columns(self, path: str) -> list[tuple[str, str]]:
-        info = self._catalog.gettableitemsfrom(path, idempotency_key=f"gpkg-{uuid.uuid4()}")
-        return list(info.schema.items())
-
-    def select_sql(self, path: str, limit: int | None) -> str:
-        """The SELECT that reads `path` on the gateway, with an optional row limit."""
-        sql = f"SELECT * FROM {self._catalog.source_sql(path)}"
-        return f"{sql} LIMIT {int(limit)}" if limit else sql
 
     def batches(self, sql: str) -> Iterator[pa.RecordBatch]:
         token = self._token_provider()

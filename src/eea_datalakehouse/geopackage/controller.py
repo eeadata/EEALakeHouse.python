@@ -174,14 +174,19 @@ class DremioSource:
 
 
 def open_source(catalog: Any) -> Any:
-    """The :class:`DatasetSource` for `catalog`: a :class:`~.flight_source.FlightSource`
-    (the Arrow Flight gateway) on Polaris, a :class:`DremioSource` on Dremio. Use it
-    as a context manager: it is closed when the export ends."""
+    """The :class:`DatasetSource` for `catalog`. On Polaris: a
+    :class:`~.flight_source.FlightSource` (the Arrow Flight gateway) when
+    ``FLIGHT_HOST`` names one, else a :class:`~.polaris_source.DuckDbSource` (this
+    kernel's DuckDB). On Dremio: a :class:`DremioSource`. Use it as a context manager:
+    it is closed when the export ends."""
     from ..catalog.polaris import PolarisCatalog
     from .flight_source import FlightSource
+    from .polaris_source import DuckDbSource
 
     if isinstance(catalog, PolarisCatalog):
-        return FlightSource(catalog)
+        if catalog.settings.flight_configured:
+            return FlightSource(catalog)
+        return DuckDbSource(catalog)
     return DremioSource(catalog)
 
 

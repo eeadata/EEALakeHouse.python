@@ -582,7 +582,7 @@ _GPKG_HELP = [
         "filename / output_dir default to <dataset>.gpkg in the notebook's folder; overwrite=True "
         "(default) replaces an existing file. workers tables are streamed at once, each over "
         "its own Arrow Flight channel — from Dremio, or on Polaris from the EEA Lakehouse "
-        "Arrow Flight gateway.",
+        "Arrow Flight gateway (FLIGHT_HOST), else from this kernel's DuckDB.",
     ),
 ]
 _GPKG_HELP_NOTE = (
@@ -614,7 +614,8 @@ _GPKG_HELP_NOTE = (
     "\n"
     "Reads with %catalog's connection: DREMIO_BASE_URL / DREMIO_TOKEN on Dremio; on Polaris "
     "the listing comes from Polaris and the rows from the Arrow Flight gateway "
-    "(FLIGHT_HOST / FLIGHT_HOST_PORT), as you (KEYCLOAK_ACCESS_TOKEN). Written with sqlite3, "
+    "(FLIGHT_HOST / FLIGHT_HOST_PORT, as you: KEYCLOAK_ACCESS_TOKEN) — or, with FLIGHT_HOST "
+    "empty, from this kernel's DuckDB, signed in as %catalog is. Written with sqlite3, "
     "shapely and pyproj (no GDAL)."
 )
 

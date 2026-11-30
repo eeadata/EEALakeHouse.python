@@ -28,7 +28,7 @@ Polaris hands out per-table credentials instead and the static key is unused.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import pyarrow as pa
@@ -227,7 +227,7 @@ class DuckDbEngine:
         try:
             connection = self.connection
             return query(connection) if query else connection.execute(sql)
-        except CatalogOperationError:
+        except (CatalogOperationError, StopIteration):
             raise
         except Exception as exc:
             message = str(exc)
@@ -260,6 +260,24 @@ class DuckDbEngine:
             return fetch()
 
         return self._run(sql, query)
+
+    def stream_batches(self, sql: str, batch_size: int = 100_000) -> Iterator[pa.RecordBatch]:
+        """The result of `sql`, a batch at a time, on a cursor of its own — so several
+        streams can run at once, from different threads (DuckDB connections aren't
+        shared across threads; a cursor sees the same attached catalog and secrets)."""
+        cursor = self._run(sql, lambda connection: connection.cursor())
+        try:
+            relation = self._run(sql, lambda _: cursor.sql(sql))
+            reader = getattr(relation, "to_arrow_reader", None) or relation.fetch_arrow_reader
+            stream = self._run(sql, lambda _: reader(batch_size))
+            while True:
+                try:
+                    batch = self._run(sql, lambda _: stream.read_next_batch())
+                except StopIteration:
+                    return
+                yield batch
+        finally:
+            cursor.close()
 
     def record_batches(self, sql: str, batch_size: int = 100_000) -> pa.RecordBatchReader:
         """The result of `sql`, streamed as Arrow record batches."""
