@@ -191,7 +191,28 @@ def test_the_stacks_own_ca_is_trusted_and_checked() -> None:
     engine, _ = _engine(PolarisSettings(uri="https://gateway/api/catalog", ca_file="/ca.crt"))
     statements = engine.setup_statements()
     assert statements[:2] == [
-        "SET ca_cert_file = '/ca.crt'",
-        "SET enable_server_cert_verification = true",
+        "SET GLOBAL ca_cert_file = '/ca.crt'",
+        "SET GLOBAL enable_server_cert_verification = true",
     ]
     assert not any("ca_cert_file" in s for s in _engine()[0].setup_statements())
+
+
+def test_the_ca_reaches_the_cursors_streams_run_on() -> None:
+    """Found against the live stack: %gpkg streams on cursors, and a session-only
+    SET left them without the CA (certificate verification failed)."""
+    connection = duckdb.connect()
+    connection.execute("LOAD httpfs")
+    engine = DuckDbEngine(
+        PolarisSettings(uri="https://gateway/api/catalog", ca_file="/ca.crt"),
+        token_provider=lambda: "t",
+    )
+    for statement in engine.setup_statements()[:2]:
+        connection.execute(statement)
+    cursor = connection.cursor()
+    settings = dict(
+        cursor.execute(
+            "SELECT name, value FROM duckdb_settings() "
+            "WHERE name IN ('ca_cert_file', 'enable_server_cert_verification')"
+        ).fetchall()
+    )
+    assert settings == {"ca_cert_file": "/ca.crt", "enable_server_cert_verification": "true"}

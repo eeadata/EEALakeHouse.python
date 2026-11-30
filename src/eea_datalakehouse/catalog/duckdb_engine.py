@@ -166,8 +166,10 @@ class DuckDbEngine:
         statements: list[str] = []
         if settings.ca_file:
             # The stack's own CA (an HTTPS gateway in front of Polaris): trust it, and check.
-            statements.append(f"SET ca_cert_file = {quote_literal(settings.ca_file)}")
-            statements.append("SET enable_server_cert_verification = true")
+            # GLOBAL: a plain SET holds for this session only, and the cursors streams run
+            # on (%gpkg) would go without it. Global to this engine's own database only.
+            statements.append(f"SET GLOBAL ca_cert_file = {quote_literal(settings.ca_file)}")
+            statements.append("SET GLOBAL enable_server_cert_verification = true")
         if not settings.vended_credentials:
             scheme, _, host = settings.s3_endpoint.partition("://")
             key = (
