@@ -9,7 +9,6 @@ from eea_datalakehouse.catalog.errors import CatalogOperationError
 from eea_datalakehouse.catalog.polaris import PolarisCatalog
 from eea_datalakehouse.catalog.polaris_rest import PolarisRestClient
 from eea_datalakehouse.catalog.session import (
-    CatalogCommitError,
     CatalogSession,
     CatalogSessionError,
 )
@@ -159,10 +158,14 @@ def test_session_use_of_a_missing_path() -> None:
 
 def test_verbs_not_ported_yet_say_so() -> None:
     catalog, _ = _catalog(_bwd())
-    session = CatalogSession(catalog)
-    session.data_copy(f"{AREA}.draft.stations", f"{AREA}.draft.copy")
-    with pytest.raises(CatalogCommitError, match="not available on the Polaris backend yet"):
-        session.commit()
+    with pytest.raises(CatalogOperationError, match="not available on the Polaris backend yet"):
+        catalog.publish_dataflow(
+            "eea_lakehouse.water.bathing.bwd",
+            overwrite=True,
+            partitions=(),
+            idempotency_key="k",
+            notes=[],
+        )
 
 
 def test_magic_builds_a_polaris_session(monkeypatch: pytest.MonkeyPatch) -> None:

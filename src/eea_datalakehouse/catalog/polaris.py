@@ -19,7 +19,7 @@ from typing import Any, Literal, NoReturn
 
 from . import operations
 from .backend import Partitions, PublishOutcome
-from .duckdb_engine import DuckDbEngine, quote_literal
+from .duckdb_engine import DuckDbEngine, quote_identifier, quote_literal
 from .errors import CatalogAuthError, CatalogOperationError
 from .operations import TableInfo, VersionResult
 from .polaris_rest import PARQUET_FORMAT, PolarisHttpError, PolarisRestClient
@@ -111,6 +111,85 @@ def _snapshot_rows(metadata: dict[str, Any]) -> int | None:
     if deletes or "total-records" not in summary:
         return None
     return int(summary["total-records"])
+
+
+# The property a view registered here keeps its source path in.
+VIEW_SOURCE_PROPERTY = "eea.source"
+
+# DuckDB types an Iceberg table can't hold, and what to cast them to.
+_ICEBERG_CASTS = {
+    "TINYINT": "INTEGER",
+    "SMALLINT": "INTEGER",
+    "UTINYINT": "INTEGER",
+    "USMALLINT": "INTEGER",
+    "UINTEGER": "BIGINT",
+    "UBIGINT": "DECIMAL(38, 0)",
+    "HUGEINT": "DECIMAL(38, 0)",
+    "UHUGEINT": "DECIMAL(38, 0)",
+    "TIMESTAMP_NS": "TIMESTAMP",
+    "TIMESTAMP_MS": "TIMESTAMP",
+    "TIMESTAMP_S": "TIMESTAMP",
+    "TIME WITH TIME ZONE": "VARCHAR",
+    "INTERVAL": "VARCHAR",
+    "BIT": "VARCHAR",
+    "JSON": "VARCHAR",
+}
+
+
+def _iceberg_column(name: str, duck_type: str) -> str:
+    """The select expression for column `name` of DuckDB type `duck_type` in a
+    table written to Iceberg: the column itself, or a cast to a type Iceberg has."""
+    column = quote_identifier(name)
+    kind = duck_type.upper()
+    if kind == "GEOMETRY" or kind.startswith("GEOMETRY("):
+        return f"ST_AsWKB({column}) AS {column}"
+    if kind.startswith("ENUM("):
+        return f"CAST({column} AS VARCHAR) AS {column}"
+    if kind in _ICEBERG_CASTS:
+        return f"CAST({column} AS {_ICEBERG_CASTS[kind]}) AS {column}"
+    return column
+
+
+_ICEBERG_TYPES = {
+    "BOOLEAN": "boolean",
+    "TINYINT": "int",
+    "SMALLINT": "int",
+    "INTEGER": "int",
+    "UTINYINT": "int",
+    "USMALLINT": "int",
+    "BIGINT": "long",
+    "UINTEGER": "long",
+    "FLOAT": "float",
+    "DOUBLE": "double",
+    "VARCHAR": "string",
+    "BLOB": "binary",
+    "DATE": "date",
+    "TIME": "time",
+    "TIMESTAMP": "timestamp",
+    "TIMESTAMP_NS": "timestamp",
+    "TIMESTAMP_MS": "timestamp",
+    "TIMESTAMP_S": "timestamp",
+    "TIMESTAMP WITH TIME ZONE": "timestamptz",
+    "UUID": "uuid",
+}
+_DECIMAL_RE = re.compile(r"^DECIMAL\((\d+),\s*(\d+)\)$")
+
+
+def _iceberg_type(duck_type: str) -> str:
+    """A DuckDB column type as an Iceberg primitive type name, for a view's schema;
+    anything without one (nested, geometry, …) is described as a string."""
+    kind = duck_type.upper()
+    decimal = _DECIMAL_RE.match(kind)
+    if decimal:
+        return f"decimal({decimal.group(1)}, {decimal.group(2)})"
+    return _ICEBERG_TYPES.get(kind, "string")
+
+
+def _iceberg_fields(columns: list[tuple[str, str]]) -> list[dict[str, Any]]:
+    return [
+        {"id": number, "name": name, "type": _iceberg_type(kind), "required": False}
+        for number, (name, kind) in enumerate(columns, start=1)
+    ]
 
 
 class PolarisCatalog:
@@ -534,13 +613,70 @@ class PolarisCatalog:
         if remaining != current:
             self.settagsto(path, remaining, idempotency_key=idempotency_key)
 
-    # -- not on Polaris yet (next steps of the migration) ----------------------------
+    # -- data: copy, move, views, deletes ------------------------------------------------
 
-    def _not_yet(self, verb: str) -> NoReturn:
-        raise CatalogOperationError(
-            f"{verb} is not available on the Polaris backend yet — set "
-            "EEA_CATALOG_BACKEND=dremio to run it on Dremio"
-        )
+    def _columns(self, path: str) -> list[tuple[str, str]]:
+        """``(name, DuckDB type)`` of every column the table or view at `path` returns."""
+        rows = self.engine.fetch_all(f"DESCRIBE SELECT * FROM {self.source_sql(path)}")
+        return [(str(r["column_name"]), str(r["column_type"])) for r in rows]
+
+    def iceberg_select(self, path: str) -> str:
+        """``SELECT …`` reading `path` with every column in a type an Iceberg table
+        can hold — nanosecond timestamps as microseconds, unsigned and small integers
+        widened, geometry as WKB, and so on (see `_iceberg_column`)."""
+        columns = self._columns(path)
+        source = self.source_sql(path)
+        select = [_iceberg_column(name, kind) for name, kind in columns]
+        if all(
+            expr == quote_identifier(name) for expr, (name, _) in zip(select, columns, strict=True)
+        ):
+            return f"SELECT * FROM {source}"
+        return f"SELECT {', '.join(select)} FROM {source}"
+
+    def _drop(self, namespace: list[str], name: str, kind: EntryType) -> None:
+        """Drop `name` in `namespace`, which is a `kind`: a table with its data
+        files, a view, or a read-only Parquet table's registration (its files stay)."""
+        if kind == "table":
+            self.rest.drop_table(namespace, name)
+        elif kind == "view":
+            self.rest.drop_view(namespace, name)
+        else:
+            self.rest.drop_generic(namespace, name)
+
+    def _prepare_target(
+        self,
+        source_path: str,
+        target_path: str,
+        *,
+        overwrite: bool,
+        create_target_folder: bool,
+    ) -> tuple[list[str], str]:
+        """Checks shared by copy, move and view creation: the source exists; a
+        target that is an existing folder gets the source's name inside it; the
+        target's folder exists (or is created); an existing target is dropped with
+        `overwrite`, an error without it. ``(namespace, name)`` of the target."""
+        if self._kind_of(source_path) is None:
+            raise CatalogOperationError(f"source {source_path!r} does not exist")
+        if self.is_folder(target_path):
+            target_path = f"{target_path}.{source_path.rsplit('.', 1)[-1]}"
+        if target_path == source_path:
+            raise CatalogOperationError(f"source and target are the same: {source_path!r}")
+        namespace, name = self._split(target_path)
+        if create_target_folder:
+            self.ensure_folder_path(self.path_of(namespace))
+        elif not self.rest.namespace_exists(namespace):
+            raise CatalogOperationError(
+                f"folder {self.path_of(namespace)!r} does not exist — pass "
+                "create_target_folder=True, or end the target with / to create it"
+            )
+        existing = self._entry_type(namespace, name)
+        if existing is not None:
+            if not overwrite:
+                raise CatalogOperationError(
+                    f"target {target_path!r} already exists — pass overwrite=True to replace it"
+                )
+            self._drop(namespace, name, existing)
+        return namespace, name
 
     def datacopy(
         self,
@@ -550,8 +686,20 @@ class PolarisCatalog:
         overwrite: bool = False,
         create_target_folder: bool = False,
         idempotency_key: str,
-    ) -> Any:
-        self._not_yet("data_copy")
+    ) -> str:
+        """Copy the table or view at `source_path` into a new Iceberg table
+        (``CREATE TABLE … AS SELECT`` in DuckDB): a snapshot of what it returns.
+        A target that is an existing folder gets the source's name inside it.
+        Returns the target path."""
+        namespace, name = self._prepare_target(
+            source_path,
+            target_path,
+            overwrite=overwrite,
+            create_target_folder=create_target_folder,
+        )
+        target = self.engine.table_ref(namespace, name)
+        self.engine.execute(f"CREATE TABLE {target} AS {self.iceberg_select(source_path)}")
+        return self.path_of([*namespace, name])
 
     def datamove(
         self,
@@ -562,8 +710,93 @@ class PolarisCatalog:
         overwrite: bool = False,
         create_target_folder: bool = False,
         idempotency_key: str,
-    ) -> Any:
-        self._not_yet("data_move")
+    ) -> str:
+        """`datacopy`, then drop the source (whatever it is) once the copy is
+        there. The target is always an Iceberg table. Returns the target path."""
+        source_kind = self._source_entry(source_path)
+        target = self.datacopy(
+            source_path,
+            target_path,
+            overwrite=overwrite,
+            create_target_folder=create_target_folder,
+            idempotency_key=idempotency_key,
+        )
+        if self._kind_of(target) is None:
+            raise CatalogOperationError(
+                f"target {target!r} does not exist after the copy — the move did not complete"
+            )
+        namespace, name = self._split(source_path)
+        self._drop(namespace, name, source_kind)
+        return target
+
+    def _source_entry(self, path: str) -> EntryType:
+        namespace, name = self._split(path)
+        kind = self._entry_type(namespace, name)
+        if kind is None:
+            raise CatalogOperationError(f"source {path!r} does not exist")
+        return kind
+
+    def createview(
+        self,
+        source_path: str,
+        target_path: str,
+        *,
+        overwrite: bool = False,
+        create_target_folder: bool = False,
+        idempotency_key: str,
+    ) -> str:
+        """Register an Iceberg view at `target_path` over `source_path`
+        (``SELECT * FROM`` it). A view over an Iceberg table also gets the same
+        SQL for Trino, which names it the same way. Returns the view's path."""
+        source_kind = self._source_entry(source_path)
+        columns = self._columns(source_path)
+        sql = f"SELECT * FROM {self.source_sql(source_path)}"
+        namespace, name = self._prepare_target(
+            source_path,
+            target_path,
+            overwrite=overwrite,
+            create_target_folder=create_target_folder,
+        )
+        self.rest.create_view(
+            namespace,
+            name,
+            sql=sql,
+            fields=_iceberg_fields(columns),
+            default_namespace=namespace,
+            other_dialects={"trino": sql} if source_kind == "table" else None,
+            properties={VIEW_SOURCE_PROPERTY: source_path},
+        )
+        return self.path_of([*namespace, name])
+
+    def deleteview(self, view_path: str, *, idempotency_key: str) -> None:
+        """Drop the view; a missing one is a no-op, a table an error."""
+        namespace, name = self._split(view_path)
+        kind = self._entry_type(namespace, name)
+        if kind is None:
+            return
+        if kind != "view":
+            raise CatalogOperationError(f"{view_path!r} is a {_KIND_NAMES[kind]}, not a view")
+        self.rest.drop_view(namespace, name)
+
+    def deletetable(self, table_path: str, *, idempotency_key: str) -> None:
+        """Drop the table (with its data files; a read-only Parquet table's
+        registration only); a missing one is a no-op, a view an error."""
+        namespace, name = self._split(table_path)
+        kind = self._entry_type(namespace, name)
+        if kind is None:
+            return
+        if kind == "view":
+            raise CatalogOperationError(f"{table_path!r} is a view, not a table")
+        self._drop(namespace, name, kind)
+
+    def drop_entry(self, path: str, *, idempotency_key: str) -> None:
+        """Drop whatever table or view is at `path`; nothing there is a no-op."""
+        namespace, name = self._split(path)
+        kind = self._entry_type(namespace, name)
+        if kind is not None:
+            self._drop(namespace, name, kind)
+
+    # -- versions ------------------------------------------------------------------------
 
     def createversion(
         self,
@@ -577,27 +810,132 @@ class PolarisCatalog:
         include_views: bool = False,
         idempotency_key: str,
     ) -> VersionResult:
-        self._not_yet("create_version")
+        """Copy the listed tables of the folder `source_path` into the version
+        folder ``{target_path}.{version_name}`` — the same rules as Dremio's
+        `operations.createversion` (what is skipped, what `overwrite` replaces,
+        what is cleaned up when a copy fails); each copy is a `datacopy`."""
+        source_path, version_name, entries = operations._check_version_args(  # noqa: SLF001
+            source_path, version_name, tables
+        )
+        version_path = f"{target_path}.{version_name}"
+        created_targets: list[str] = []
+        created_folder = False
+        new_tables: list[str] = []
+        try:
+            copies, from_views, skipped, target_exists, folder_exists = self._plan_version(
+                source_path,
+                entries,
+                version_path,
+                target_path,
+                overwrite=overwrite,
+                create_target_folder=create_target_folder,
+                include_views=include_views,
+            )
+            if not target_exists:
+                created_targets = self.ensure_folder_path(target_path)
+            if not folder_exists:
+                self.createfolder(version_path, idempotency_key=idempotency_key)
+                created_folder = True
+            copied: list[tuple[str, str]] = []
+            replaced: list[str] = []
+            for source_table, target_table in copies:
+                existed = folder_exists and self._kind_of(target_table) is not None
+                self.datacopy(
+                    source_table,
+                    target_table,
+                    overwrite=overwrite,
+                    create_target_folder=True,
+                    idempotency_key=idempotency_key,
+                )
+                copied.append((source_table, target_table))
+                (replaced if existed else new_tables).append(target_table)
+        except Exception as exc:
+            created_top = (
+                created_targets[0]
+                if created_targets
+                else (version_path if created_folder else None)
+            )
+            try:
+                if created_top is not None:
+                    self.deletefolder(created_top, cascade=True, idempotency_key=idempotency_key)
+                else:
+                    for table in new_tables:
+                        self.drop_entry(table, idempotency_key=idempotency_key)
+            except Exception as cleanup_error:  # noqa: BLE001 — the original failure is raised
+                leftover = created_top or ", ".join(new_tables)
+                exc.add_note(f"cleanup failed, check {leftover} by hand: {cleanup_error}")
+            raise
+        return VersionResult(
+            version_path=version_path,
+            copied=copied,
+            skipped=skipped,
+            replaced=replaced,
+            created_folder=created_folder,
+            created_target_folders=created_targets,
+            from_views=from_views,
+        )
 
-    def createview(
+    def _plan_version(
         self,
         source_path: str,
+        entries: list[str],
+        version_path: str,
         target_path: str,
         *,
-        overwrite: bool = False,
-        create_target_folder: bool = False,
-        idempotency_key: str,
-    ) -> Any:
-        self._not_yet("create_view")
+        overwrite: bool,
+        create_target_folder: bool,
+        include_views: bool,
+    ) -> tuple[list[tuple[str, str]], list[str], list[tuple[str, str]], bool, bool]:
+        """Everything `createversion` checks before it writes anything:
+        ``(copies, from_views, skipped, target_exists, folder_exists)``."""
+        if not self.exists(source_path):
+            raise CatalogOperationError(f"source {source_path!r} does not exist")
+        if not self.is_folder(source_path):
+            raise CatalogOperationError(f"source {source_path!r} is not a folder")
+        target_exists = self.exists(target_path)
+        if not target_exists and not create_target_folder:
+            raise CatalogOperationError(
+                f"target {target_path!r} does not exist — pass create_target_folder=True to "
+                "create it"
+            )
+        folder_exists = target_exists and self.exists(version_path)
+        if folder_exists and not overwrite:
+            raise CatalogOperationError(
+                f"version {version_path!r} already exists — pass overwrite=True to replace "
+                "the listed tables in it"
+            )
+        if folder_exists and not self.is_folder(version_path):
+            raise CatalogOperationError(f"{version_path!r} exists but is not a folder")
+        available = dict(self.list_dataset_kinds(source_path))
+        copies: list[tuple[str, str]] = []
+        skipped: list[tuple[str, str]] = []
+        from_views: list[str] = []
+        for source_table in operations._expand_entries(source_path, entries, available):  # noqa: SLF001
+            folders = {segment.lower() for segment in source_table.split(".")[:-1]}
+            shared = sorted(folders & operations._SHARED_TABLE_FOLDERS)  # noqa: SLF001
+            if shared:
+                skipped.append((source_table, f"{shared[0]} table — not versioned"))
+            elif available[source_table] == "VIEW" and not include_views:
+                skipped.append((source_table, "view — only tables are versioned"))
+            else:
+                relative = source_table[len(source_path) + 1 :]
+                copies.append((source_table, f"{version_path}.{relative}"))
+                if available[source_table] == "VIEW":
+                    from_views.append(source_table)
+        if not copies:
+            reasons = "; ".join(f"{table}: {reason}" for table, reason in skipped)
+            raise CatalogOperationError(
+                f"nothing to copy — every listed table was skipped ({reasons})"
+            )
+        return copies, from_views, skipped, target_exists, folder_exists
 
-    def deleteview(self, view_path: str, *, idempotency_key: str) -> Any:
-        self._not_yet("delete_view")
+    # -- not on Polaris yet (next steps of the migration) ----------------------------
 
-    def deletetable(self, table_path: str, *, idempotency_key: str) -> Any:
-        self._not_yet("delete_table")
-
-    def drop_entry(self, path: str, *, idempotency_key: str) -> None:
-        self._not_yet("dropping a table or view")
+    def _not_yet(self, verb: str) -> NoReturn:
+        raise CatalogOperationError(
+            f"{verb} is not available on the Polaris backend yet — set "
+            "EEA_CATALOG_BACKEND=dremio to run it on Dremio"
+        )
 
     def publish_target(self, area: str) -> str:
         return f"the public data store ({area})"

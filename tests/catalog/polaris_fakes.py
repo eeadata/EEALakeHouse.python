@@ -200,15 +200,19 @@ class FakePolarisRest:
         fields: Sequence[Mapping[str, Any]],
         default_namespace: Sequence[str] = (),
         dialect: str = "duckdb",
+        other_dialects: Mapping[str, str] | None = None,
         properties: Mapping[str, str] | None = None,
     ) -> None:
         self.calls.append(("create_view", tuple(namespace), name))
         key = self._need(namespace)
         if (key, name) in self.views or (key, name) in self.tables:
             raise PolarisHttpError(f"{name} already exists", status=409)
-        self.views[(key, name)] = FakeEntry(
-            dict(properties or {}), view_metadata(sql, fields, dialect)
-        )
+        metadata = view_metadata(sql, fields, dialect)
+        metadata["versions"][0]["representations"] += [
+            {"type": "sql", "sql": text, "dialect": other}
+            for other, text in (other_dialects or {}).items()
+        ]
+        self.views[(key, name)] = FakeEntry(dict(properties or {}), metadata)
 
     def update_table_properties(
         self,

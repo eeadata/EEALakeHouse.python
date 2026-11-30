@@ -388,10 +388,17 @@ class PolarisRestClient:
         fields: Sequence[Mapping[str, Any]],
         default_namespace: Namespace = (),
         dialect: str = "duckdb",
+        other_dialects: Mapping[str, str] | None = None,
         properties: Mapping[str, str] | None = None,
     ) -> None:
         """Register a view: its SQL, and the Iceberg schema `fields` of what it
-        returns (``{"id", "name", "type", "required"}`` each)."""
+        returns (``{"id", "name", "type", "required"}`` each). `other_dialects`
+        adds the same view's SQL for other engines (dialect → SQL)."""
+        representations = [{"type": "sql", "sql": sql, "dialect": dialect}]
+        representations += [
+            {"type": "sql", "sql": text, "dialect": name}
+            for name, text in (other_dialects or {}).items()
+        ]
         self._call(
             "POST",
             f"{self._ns_path(namespace)}/views",
@@ -404,7 +411,7 @@ class PolarisRestClient:
                     "timestamp-ms": int(time.time() * 1000),
                     "summary": {"engine-name": dialect, "engine-version": "eea_datalakehouse"},
                     "default-namespace": list(default_namespace),
-                    "representations": [{"type": "sql", "sql": sql, "dialect": dialect}],
+                    "representations": representations,
                 },
                 "properties": dict(properties or {}),
             },

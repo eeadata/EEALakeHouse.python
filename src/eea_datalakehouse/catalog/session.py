@@ -231,10 +231,15 @@ def _plan_version_views(
     return plan
 
 
+def _same_tag(a: str, b: str) -> bool:
+    """Whether two tags are the same: Dremio keeps "#public", Polaris "public"."""
+    return a.strip().lstrip("#").lower() == b.strip().lstrip("#").lower()
+
+
 def _add_tag(catalog: CatalogBackend, path: str, tag: str, *, idempotency_key: str) -> None:
     """Add `tag` to `path`'s tags, keeping the others."""
     tags = catalog.gettagsfrom(path, idempotency_key=f"{idempotency_key}-read")
-    if tag not in tags:
+    if not any(_same_tag(existing, tag) for existing in tags):
         catalog.settagsto(path, [*tags, tag], idempotency_key=idempotency_key)
 
 
@@ -250,9 +255,11 @@ def _remove_tag_under(
     ``(path, tags before)`` to `removed` as it goes, so an undo can restore them."""
     for number, path in enumerate(catalog.list_datasets(folder), start=1):
         tags = catalog.gettagsfrom(path, idempotency_key=f"{key}-{number}-read")
-        if tag in tags:
+        if any(_same_tag(existing, tag) for existing in tags):
             catalog.settagsto(
-                path, [t for t in tags if t != tag], idempotency_key=f"{key}-{number}"
+                path,
+                [t for t in tags if not _same_tag(t, tag)],
+                idempotency_key=f"{key}-{number}",
             )
             removed.append((path, tags))
 
