@@ -36,8 +36,10 @@ PublishOutcome = tuple[int, Callable[[], None]]
 class CatalogBackend(Protocol):
     """The catalog operations `CatalogSession` is built on."""
 
-    # The first segment of every absolute path, e.g. "catalog" or "eea_lakehouse".
-    root: str
+    @property
+    def root(self) -> str:
+        """The first segment of every absolute path: "catalog" or "eea_lakehouse"."""
+        ...
 
     def close(self) -> None: ...
 

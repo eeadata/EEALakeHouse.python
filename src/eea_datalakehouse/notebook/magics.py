@@ -102,11 +102,11 @@ from IPython.display import HTML, display
 
 from ..catalog import Catalog
 from ..catalog.backend import CatalogBackend
+from ..catalog.polaris import PolarisCatalog
 from ..catalog.session import CatalogSession, CatalogSessionError
 from ..catalog.settings import (
     DremioSettings,
     PolarisSettings,
-    SettingsError,
     backend_name,
 )
 from ..dds_documents.controller import DdsFolder, PushReport, closest_folder, valid_folders_hint
@@ -604,11 +604,7 @@ def _build_catalog_session() -> CatalogSession:
     `catalog.settings`) — a `SettingsError` (a `RuntimeError`) names whatever
     variable is missing."""
     if backend_name() == "polaris":
-        PolarisSettings.from_env()  # a missing variable is reported first
-        raise SettingsError(
-            "%catalog: the Polaris backend is not implemented yet on this branch — "
-            "set EEA_CATALOG_BACKEND=dremio to use Dremio"
-        )
+        return CatalogSession(PolarisCatalog(PolarisSettings.from_env()))
     dremio = DremioSettings.from_env()
     return CatalogSession(Catalog(dremio.base_url, dremio.token, username=dremio.username))
 
