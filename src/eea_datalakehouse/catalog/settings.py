@@ -83,7 +83,13 @@ def user_token(environ: Mapping[str, str] | None = None) -> str | None:
     """The signed-in user's Keycloak access token (``KEYCLOAK_ACCESS_TOKEN``), or None.
 
     Read on every call, not once: the Kubernetes deployment refreshes it in the
-    server's environment, and a kernel started later sees the new one."""
+    server's environment, and a kernel started later sees the new one. After
+    `keycloak.login()` it is that session's token, renewed before it expires."""
+    if environ is None:
+        from . import keycloak  # here, not at the top: keycloak imports this module
+
+        if keycloak.active():
+            return keycloak.current_token()
     env = os.environ if environ is None else environ
     return _get(env, "KEYCLOAK_ACCESS_TOKEN") or None
 

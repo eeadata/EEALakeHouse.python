@@ -164,6 +164,7 @@ def _real_engine() -> DuckDbEngine:
     """An engine on a plain in-memory DuckDB, without the catalog (no Polaris here)."""
     engine = DuckDbEngine(PolarisSettings(uri=URI), token_provider=lambda: "t")
     engine._connection = duckdb.connect()  # noqa: SLF001 — skip the ATTACH
+    engine._token = "t"  # noqa: SLF001 — opened with the current token
     return engine
 
 

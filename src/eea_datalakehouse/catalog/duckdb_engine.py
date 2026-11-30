@@ -77,6 +77,7 @@ class DuckDbEngine:
         self._connect = connect
         self._token_provider = token_provider
         self._connection: Any = None
+        self._token: str | None = None  # the token the connection was opened with
         self._lock = threading.Lock()
 
     def __repr__(self) -> str:
@@ -103,11 +104,21 @@ class DuckDbEngine:
 
     @property
     def connection(self) -> Any:
-        """The DuckDB connection, opened (and the catalog attached) on first use."""
+        """The DuckDB connection, opened (and the catalog attached) on first use — and
+        again when the user's token has changed (renewed, or a new sign-in), since the
+        connection keeps the token it was opened with."""
+        token = self._token_provider()
+        stale = None
         with self._lock:
+            if self._connection is not None and token != self._token:
+                stale, self._connection = self._connection, None
             if self._connection is None:
                 self._connection = self._open()
-            return self._connection
+                self._token = token
+            connection = self._connection
+        if stale is not None:
+            stale.close()
+        return connection
 
     def reset(self) -> None:
         """Close the connection; the next query opens a new one (with a fresh token)."""

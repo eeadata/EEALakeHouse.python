@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -55,6 +56,25 @@ class Gateway(flight.FlightServerBase):  # type: ignore[misc]
         return flight.RecordBatchStream(self.tables[sql])
 
 
+def _wait_until_serving(port: int, seconds: float = 10.0) -> None:
+    """Block until the test server answers (a refused sign-in counts): the thread
+    may not be serving yet when the first test call is made."""
+    deadline = time.monotonic() + seconds
+    while True:
+        client = flight.FlightClient(f"grpc://127.0.0.1:{port}")
+        try:
+            list(client.list_actions())
+            return
+        except flight.FlightUnauthenticatedError:
+            return
+        except flight.FlightUnavailableError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
+        finally:
+            client.close()
+
+
 @pytest.fixture
 def gateway() -> Iterator[Gateway]:
     stations = pa.table(
@@ -81,6 +101,7 @@ def gateway() -> Iterator[Gateway]:
     )
     thread = threading.Thread(target=server.serve, daemon=True)
     thread.start()
+    _wait_until_serving(server.port)
     yield server
     server.shutdown()
 
@@ -111,7 +132,11 @@ def _catalog(port: int = 1) -> PolarisCatalog:
 
 
 def _source(gateway: Gateway, token: str | None = TOKEN) -> FlightSource:
-    return FlightSource(_catalog(gateway.port), token_provider=lambda: token)
+    return FlightSource(
+        _catalog(gateway.port),
+        location=f"grpc://127.0.0.1:{gateway.port}",  # not "localhost": no IPv6 detour
+        token_provider=lambda: token,
+    )
 
 
 # -- the source -----------------------------------------------------------------------------------

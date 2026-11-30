@@ -469,6 +469,7 @@ unchanged). The commands, their arguments and `%%catalog` stay the same.
 | `POLARIS_URI` | `http://localhost:<POLARIS_HOST_PORT>/api/catalog` | Iceberg REST base |
 | `POLARIS_CATALOG` [`POLARIS_CATALOG_NAME`] | `eea_lakehouse` | the catalog, and the root of every path |
 | `KEYCLOAK_ACCESS_TOKEN` | — | you: Polaris, the Flight gateway and DDS apply your grants |
+| `KEYCLOAK_URL`, `KEYCLOAK_CLIENT_ID` | —, `eea-notebook` | outside JupyterLab: the realm to sign in to with `keycloak.login()` (below) |
 | `POLARIS_CLIENT_ID` / `_SECRET` [`POLARIS_ROOT_CLIENT_ID` / `_SECRET`] | — | `%catalog` only, when there is no user token |
 | `POLARIS_VENDED_CREDENTIALS` | off | per-table storage keys from Polaris |
 | `S3_ENDPOINT` [`POLARIS_CATALOG_S3_ENDPOINT_URL` + `_PORT`], `AWS_REGION` | `localhost:9100`, `us-east-1` | the catalog's object store (RustFS) |
@@ -477,6 +478,19 @@ unchanged). The commands, their arguments and `%%catalog` stay the same.
 | `FLIGHT_HOST` / `FLIGHT_HOST_PORT` | empty / `8815` | Arrow Flight gateway (`%gpkg`); empty: `%gpkg` reads through the kernel's DuckDB |
 | `DDS_BASE_URL` | — | Document Service (`%dds`, `publish`) |
 | `LAKEHOUSE_CA_FILE` [`TRINO_CA_FILE`] | the system's CAs | CA of the stack's HTTPS gateway (Polaris, DuckDB and DDS behind it) |
+
+**Signing in outside JupyterLab.** Inside the stack's JupyterLab your token is
+already in `KEYCLOAK_ACCESS_TOKEN`. Anywhere else, sign in once with the device
+login — it prints a link and a code, you sign in in a browser, and the library
+keeps that user's token renewed for every call:
+
+```python
+from eea_datalakehouse.catalog.keycloak import login
+login()   # KEYCLOAK_URL, e.g. https://<gateway>/auth/realms/eea_datalakehouse
+```
+
+It needs a public client of the realm with the device-code flow and the same
+client scopes as `jupyterlab` (`eea-notebook` in EEALakeHouse's realm files).
 
 **What is different on Polaris**
 
@@ -673,6 +687,7 @@ context itself — raises `CatalogSessionError` if none is set yet:
 | `catalog/polaris_rest.py` | `PolarisRestClient` — Iceberg REST (namespaces, tables, views, properties) and Polaris generic tables |
 | `catalog/duckdb_engine.py` | `DuckDbEngine` — the kernel's DuckDB with the Polaris catalog attached |
 | `catalog/object_store.py` | `ObjectStore` / `s3_credentials` — the catalog's RustFS from the kernel (the user's STS keys, else the static key) |
+| `catalog/keycloak.py` | `login()` — device-code sign-in to Keycloak outside JupyterLab; the token is renewed for every client |
 | `catalog/dds_public.py` | `PublicDataClient` — the Document Service's public data store, for `publish` on Polaris |
 | `geopackage/flight_source.py` | `FlightSource` — `%gpkg` rows from Polaris over the Arrow Flight gateway |
 | `dds_ingestion/polaris_ingest.py` | `PolarisIngest` / `promote` — `%ingest` on Polaris: upload, then an Iceberg or a read-only Parquet table |

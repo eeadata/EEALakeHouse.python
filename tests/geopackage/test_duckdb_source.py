@@ -61,6 +61,7 @@ def _catalog(rows: int = 3) -> PolarisCatalog:
     settings = PolarisSettings(uri="http://polaris.test/api/catalog")
     engine = DuckDbEngine(settings, connect=lambda: None, token_provider=lambda: "t")
     engine._connection = connection  # noqa: SLF001 — skip the Iceberg ATTACH
+    engine._token = "t"  # noqa: SLF001 — opened with the current token
     return PolarisCatalog(settings, rest=cast(PolarisRestClient, rest), engine=engine)
 
 
