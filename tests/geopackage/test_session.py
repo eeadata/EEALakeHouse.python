@@ -96,7 +96,7 @@ def test_call_that_does_not_fit_the_signature_shows_the_usage() -> None:
 def test_no_catalog_is_a_session_error(tmp_path: Path) -> None:
     session = GpkgSession(resolve_path=lambda path: DATASET)
 
-    with pytest.raises(GpkgSessionError, match="no Dremio catalog"):
+    with pytest.raises(GpkgSessionError, match="no catalog to read from"):
         session.export(output_dir=str(tmp_path))
 
 

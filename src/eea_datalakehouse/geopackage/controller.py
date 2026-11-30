@@ -71,7 +71,7 @@ DEFAULT_WORKERS = 4
 # Batches a worker may have waiting for the writer before it pauses reading.
 BATCHES_AHEAD = 3
 _RESERVED_PREFIXES = ("gpkg_", "rtree_", "sqlite_")
-# Dremio DATA_TYPE -> GeoPackage type, for a table with no rows to learn from.
+# Column type -> GeoPackage type, for a table with no rows to learn from.
 _SQL_TYPES = {
     "BOOLEAN": "BOOLEAN",
     "TINYINT": "TINYINT",
@@ -86,6 +86,16 @@ _SQL_TYPES = {
     "TIMESTAMP": "DATETIME",
     "BINARY VARYING": "BLOB",
     "VARBINARY": "BLOB",
+    # Iceberg type names (Polaris' schema() of an Iceberg table or view)
+    "INT": "MEDIUMINT",
+    "LONG": "INTEGER",
+    "STRING": "TEXT",
+    "TIMESTAMPTZ": "DATETIME",
+    "BINARY": "BLOB",
+    # DuckDB type names (a read-only Parquet table on Polaris)
+    "VARCHAR": "TEXT",
+    "BLOB": "BLOB",
+    "TIMESTAMP WITH TIME ZONE": "DATETIME",
 }
 
 
@@ -161,6 +171,18 @@ class DremioSource:
             with self._lock:
                 self._opened.append(channel)
             return channel
+
+
+def open_source(catalog: Any) -> Any:
+    """The :class:`DatasetSource` for `catalog`: a :class:`~.flight_source.FlightSource`
+    (the Arrow Flight gateway) on Polaris, a :class:`DremioSource` on Dremio. Use it
+    as a context manager: it is closed when the export ends."""
+    from ..catalog.polaris import PolarisCatalog
+    from .flight_source import FlightSource
+
+    if isinstance(catalog, PolarisCatalog):
+        return FlightSource(catalog)
+    return DremioSource(catalog)
 
 
 @dataclass(frozen=True)
@@ -431,7 +453,7 @@ def _drain(inbox: queue.Queue[Any]) -> None:
 
 def _produce(source: DatasetSource, job: _Job, send: Any, stop: threading.Event) -> None:
     """Read one table and send the writer its create, its rows, then done."""
-    sql = f"SELECT * FROM {_quote_path(job.path)}" + (f" LIMIT {job.limit}" if job.limit else "")
+    sql = _select_sql(source, job.path, job.limit)
     description = f"{job.kind.lower()} {job.path}"
     batches = iter(source.batches(sql))
     try:
@@ -604,6 +626,15 @@ def _rename_fid(columns: list[tuple[str, str]]) -> list[tuple[str, str]]:
 def _chain(first: pa.RecordBatch, rest: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
     yield first
     yield from rest
+
+
+def _select_sql(source: DatasetSource, path: str, limit: int | None) -> str:
+    """The SELECT reading `path`: the source's own when it has one (Polaris
+    names tables differently and reads views through their SQL), else Dremio's."""
+    select = getattr(source, "select_sql", None)
+    if callable(select):
+        return str(select(path, limit))
+    return f"SELECT * FROM {_quote_path(path)}" + (f" LIMIT {limit}" if limit else "")
 
 
 def _quote_path(path: str) -> str:

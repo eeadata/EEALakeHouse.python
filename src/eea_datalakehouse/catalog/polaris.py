@@ -224,6 +224,10 @@ class PolarisCatalog:
     def root(self) -> str:
         return self._settings.catalog
 
+    @property
+    def settings(self) -> PolarisSettings:
+        return self._settings
+
     def close(self) -> None:
         self.engine.close()
         self.rest.close()
