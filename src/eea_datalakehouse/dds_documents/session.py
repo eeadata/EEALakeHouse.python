@@ -41,6 +41,7 @@ from typing import Any
 
 import httpx
 
+from ..catalog.settings import backend_name, polaris_catalog_name, user_token
 from ..dds_ingestion.credentials import (
     ENV_BASE_URL,
     ENV_PWD,
@@ -297,14 +298,39 @@ class DdsSession:
             raise ValueError(
                 "no DDS target path: pick a dataset folder with %catalog use(...) or pass path="
             )
+        if self._on_polaris():
+            # DDS keeps a Polaris namespace's documents under the namespace's own path,
+            # without the catalog's name: eea_lakehouse.water.bwd -> water/bwd.
+            root = polaris_catalog_name(self._environ())
+            if resolved == root:
+                raise ValueError(
+                    f"{root!r} is the catalog itself; pick a dataset folder with "
+                    "%catalog use(...) or pass path="
+                )
+            resolved = resolved.removeprefix(f"{root}.").removeprefix(f"{root}/")
         return resolved
+
+    def _environ(self) -> Mapping[str, str]:
+        return os.environ if self._env is None else self._env
+
+    def _on_polaris(self) -> bool:
+        return backend_name(self._environ()) == "polaris"
 
     def _dds(self) -> DdsController:
         if self._controller is None:
-            env = os.environ if self._env is None else self._env
-            self._controller = DdsController(
-                DocumentsClient(self._resolve_url()[0], load_dds_creds(env))
-            )
+            env = self._environ()
+            url = self._resolve_url()[0]
+            if self._on_polaris():
+                token = user_token(env)
+                if not token:
+                    raise MissingCredentialsError(
+                        "%dds on Polaris signs in with your Keycloak token: "
+                        "KEYCLOAK_ACCESS_TOKEN is not set in the kernel environment"
+                    )
+                client = DocumentsClient(url, keycloak_token=token)
+            else:
+                client = DocumentsClient(url, load_dds_creds(env))
+            self._controller = DdsController(client)
         return self._controller
 
     def _resolve_url(self) -> tuple[str, str]:

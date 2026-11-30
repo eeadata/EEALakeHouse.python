@@ -58,6 +58,13 @@ def backend_name(environ: Mapping[str, str] | None = None) -> Backend:
     return chosen
 
 
+def polaris_catalog_name(environ: Mapping[str, str] | None = None) -> str:
+    """The Polaris catalog's name (``POLARIS_CATALOG``/``POLARIS_CATALOG_NAME``,
+    default ``eea_lakehouse``) — the root of every `%catalog` path on Polaris."""
+    env = os.environ if environ is None else environ
+    return _get(env, "POLARIS_CATALOG", "POLARIS_CATALOG_NAME") or DEFAULT_POLARIS_CATALOG
+
+
 def user_token(environ: Mapping[str, str] | None = None) -> str | None:
     """The signed-in user's Keycloak access token (``KEYCLOAK_ACCESS_TOKEN``), or None.
 
@@ -178,7 +185,7 @@ class PolarisSettings:
             raise SettingsError(f"FLIGHT_HOST_PORT={flight_port!r} is not a port number") from None
         return cls(
             uri=uri.rstrip("/"),
-            catalog=_get(env, "POLARIS_CATALOG", "POLARIS_CATALOG_NAME") or DEFAULT_POLARIS_CATALOG,
+            catalog=polaris_catalog_name(env),
             client_id=_get(env, "POLARIS_CLIENT_ID", "POLARIS_ROOT_CLIENT_ID"),
             client_secret=_get(env, "POLARIS_CLIENT_SECRET", "POLARIS_ROOT_CLIENT_SECRET"),
             vended_credentials=_get(env, "POLARIS_VENDED_CREDENTIALS").lower() in _TRUE,

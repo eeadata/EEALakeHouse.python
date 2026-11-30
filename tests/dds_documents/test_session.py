@@ -478,3 +478,54 @@ def test_get_into_a_folder_of_that_name_is_refused(tmp_path: Path) -> None:
     (tmp_path / "report.pdf").mkdir()
     with pytest.raises(DdsSessionError, match="is a folder"):
         _session(env={}).get(DdsFolder.DELIVERABLES, "report.pdf", output_dir=str(tmp_path))
+
+
+# -- on the Polaris stack: Keycloak sign-in, namespace paths --------------------------------
+
+POLARIS_ENV = {
+    "DDS_BASE_URL": DDS_URL,
+    "EEA_CATALOG_BACKEND": "polaris",
+    "KEYCLOAK_ACCESS_TOKEN": "user-jwt",
+}
+POLARIS_DATASET = "eea_lakehouse.water.bwd"
+
+
+@respx.mock
+def test_push_on_polaris_signs_in_with_keycloak_under_the_namespace_path() -> None:
+    put = respx.put(file_url("water/bwd/deliverables/report.pdf")).mock(
+        return_value=httpx.Response(201)
+    )
+
+    report = _session(POLARIS_DATASET, env=POLARIS_ENV).push(DdsFolder.DELIVERABLES, REPORT)
+
+    assert report.paths == ("water/bwd/deliverables/report.pdf",)
+    headers = put.calls.last.request.headers
+    assert headers["X-Keycloak-Token"] == "user-jwt"
+    assert "Authorization" not in headers
+
+
+def test_target_on_polaris_drops_the_catalog_name() -> None:
+    session = _session(POLARIS_DATASET, env=POLARIS_ENV)
+    assert session.target(DdsFolder.METADATA) == "water/bwd/metadata"
+    assert session.target(DdsFolder.METADATA, path="water/air") == "water/air/metadata"
+
+
+def test_target_on_polaris_with_another_catalog_name() -> None:
+    session = _session("lake.water.bwd", env={**POLARIS_ENV, "POLARIS_CATALOG": "lake"})
+    assert session.target(DdsFolder.METADATA) == "water/bwd/metadata"
+
+
+def test_the_catalog_itself_is_no_dds_folder() -> None:
+    with pytest.raises(DdsSessionError, match="the catalog itself"):
+        _session("eea_lakehouse", env=POLARIS_ENV).target(DdsFolder.METADATA)
+
+
+def test_polaris_without_a_keycloak_token() -> None:
+    env = {k: v for k, v in POLARIS_ENV.items() if k != "KEYCLOAK_ACCESS_TOKEN"}
+    with pytest.raises(DdsSessionError, match="KEYCLOAK_ACCESS_TOKEN"):
+        _session(POLARIS_DATASET, env=env).push(DdsFolder.DELIVERABLES, REPORT)
+
+
+def test_documents_client_takes_one_identity() -> None:
+    with pytest.raises(ValueError, match="either creds or keycloak_token"):
+        DocumentsClient(DDS_URL)
