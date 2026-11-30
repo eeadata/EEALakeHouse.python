@@ -93,7 +93,6 @@ from __future__ import annotations
 
 import ast
 import inspect
-import os
 import re
 from html import escape as _escape
 from typing import Any
@@ -102,7 +101,14 @@ from IPython.core.magic import Magics, cell_magic, line_magic, magics_class
 from IPython.display import HTML, display
 
 from ..catalog import Catalog
+from ..catalog.backend import CatalogBackend
 from ..catalog.session import CatalogSession, CatalogSessionError
+from ..catalog.settings import (
+    DremioSettings,
+    PolarisSettings,
+    SettingsError,
+    backend_name,
+)
 from ..dds_documents.controller import DdsFolder, PushReport, closest_folder, valid_folders_hint
 from ..dds_documents.session import DdsSession, DdsSessionError
 from ..dds_ingestion.session import IngestSession, IngestSessionError
@@ -594,14 +600,17 @@ _GPKG_HELP_NOTE = (
 
 
 def _build_catalog_session() -> CatalogSession:
-    base_url = os.environ.get("DREMIO_BASE_URL")
-    token = os.environ.get("DREMIO_TOKEN")
-    username = os.environ.get("DREMIO_USERNAME")
-    if not base_url or not token:
-        raise RuntimeError(
-            "%catalog needs DREMIO_BASE_URL and DREMIO_TOKEN set in the kernel environment"
+    """A `CatalogSession` on the backend `EEA_CATALOG_BACKEND` names (see
+    `catalog.settings`) — a `SettingsError` (a `RuntimeError`) names whatever
+    variable is missing."""
+    if backend_name() == "polaris":
+        PolarisSettings.from_env()  # a missing variable is reported first
+        raise SettingsError(
+            "%catalog: the Polaris backend is not implemented yet on this branch — "
+            "set EEA_CATALOG_BACKEND=dremio to use Dremio"
         )
-    return CatalogSession(Catalog(base_url, token, username=username))
+    dremio = DremioSettings.from_env()
+    return CatalogSession(Catalog(dremio.base_url, dremio.token, username=dremio.username))
 
 
 def _build_sdi_session() -> SdiSession:
@@ -1146,7 +1155,7 @@ class EEALakehouseMagics(Magics):
                 _notify_dds_pushed(self.shell, dds_path)
         return None if result is _DISPATCH_FAILED else result
 
-    def _catalog_for_gpkg(self) -> Catalog:
+    def _catalog_for_gpkg(self) -> CatalogBackend:
         """`%catalog`'s own Catalog, building its session if need be."""
         if self._catalog_session is None:
             self._catalog_session = _build_catalog_session()  # raises without credentials

@@ -200,6 +200,31 @@ def test_missing_credentials_prints_a_friendly_message(
     assert "DREMIO_BASE_URL" in out
 
 
+def test_polaris_backend_without_its_uri_names_the_variable(
+    ip: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("EEA_CATALOG_BACKEND", "polaris")
+    monkeypatch.delenv("POLARIS_HOST_PORT", raising=False)
+
+    ip.run_line_magic("catalog", 'data_copy("a.b", "c.d")')
+
+    out = capsys.readouterr().out
+    assert "catalog error:" in out
+    assert "POLARIS_URI" in out
+
+
+def test_unknown_backend_names_the_choices(
+    ip: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("EEA_CATALOG_BACKEND", "trino")
+
+    ip.run_line_magic("catalog", 'data_copy("a.b", "c.d")')
+
+    out = capsys.readouterr().out
+    assert "catalog error:" in out
+    assert "polaris, dremio" in out
+
+
 def test_catalog_cell_magic_runs_the_magic_line_then_each_cell_line_in_order(
     ip: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

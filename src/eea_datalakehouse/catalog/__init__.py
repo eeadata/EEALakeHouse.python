@@ -25,6 +25,7 @@ rather manage the executor yourself.
 
 from __future__ import annotations
 
+from .backend import CatalogBackend
 from .client import Catalog
 from .errors import CatalogAuthError, CatalogOperationError, EngineStartingError
 from .foldertree import (
@@ -78,6 +79,7 @@ from .session import (
     CatalogSessionError,
     CommitReport,
 )
+from .settings import DremioSettings, PolarisSettings, SettingsError, backend_name
 from .sql import (
     FLIGHT_LOCATION_ENV_VAR,
     TRANSPORT_ENV_VAR,
@@ -89,6 +91,11 @@ from .sql import (
 )
 
 __all__ = [
+    "CatalogBackend",
+    "DremioSettings",
+    "PolarisSettings",
+    "SettingsError",
+    "backend_name",
     "FLIGHT_LOCATION_ENV_VAR",
     "TRANSPORT_ENV_VAR",
     "Catalog",

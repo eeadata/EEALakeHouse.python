@@ -17,3 +17,11 @@ def shell() -> Any:
     their own and getting `None`.
     """
     return globalipapp.start_ipython()
+
+
+@pytest.fixture(autouse=True)
+def _dremio_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise the Dremio-backed `%catalog`: keep a developer's own
+    Polaris variables (which would switch the backend) out of them."""
+    monkeypatch.delenv("EEA_CATALOG_BACKEND", raising=False)
+    monkeypatch.delenv("POLARIS_URI", raising=False)

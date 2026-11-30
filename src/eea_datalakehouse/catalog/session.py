@@ -38,10 +38,31 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import operations
-from .client import Catalog
+from .backend import CatalogBackend
+from .dremio_publish import PUBLIC_ROOT
 from .errors import CatalogAuthError, CatalogOperationError, EngineStartingError
+from .layout import (
+    DRAFT_FOLDER,
+    PUBLIC_TAG,
+    REFERENCE_FOLDER,
+    REFERENCE_FOLDERS,
+    VERSIONS_FOLDER,
+)
 from .operations import TableInfo
-from .sql import SqlExecutor
+
+# Re-exported: these used to live here, and callers import them from here.
+__all__ = [
+    "DRAFT_FOLDER",
+    "PUBLIC_ROOT",
+    "PUBLIC_TAG",
+    "REFERENCE_FOLDER",
+    "VERSIONS_FOLDER",
+    "CatalogCommitError",
+    "CatalogListing",
+    "CatalogSession",
+    "CatalogSessionError",
+    "CommitReport",
+]
 
 _Undo = Callable[[], None]
 
@@ -126,12 +147,12 @@ class _Irreversible(Exception):  # noqa: N818 — internal control-flow signal, 
 @dataclass
 class _Step:
     description: str
-    run: Callable[[Catalog, str], _Undo | None]
+    run: Callable[[CatalogBackend, str], _Undo | None]
     # Filled in by `run`, reported in `CommitReport.notes` once the commit succeeds.
     notes: list[str] = field(default_factory=list)
 
 
-def _read_wiki_or_none(catalog: Catalog, path: str, *, idempotency_key: str) -> str | None:
+def _read_wiki_or_none(catalog: CatalogBackend, path: str, *, idempotency_key: str) -> str | None:
     """The wiki text at `path`, or `None` if it doesn't have one (or doesn't
     exist) — `getwikifrom` can't tell those two apart, and neither needs to
     here: either way there's nothing to restore on rollback."""
@@ -141,29 +162,12 @@ def _read_wiki_or_none(catalog: Catalog, path: str, *, idempotency_key: str) -> 
         return None
 
 
-DRAFT_FOLDER = "draft"
-# Where draft_to_version puts versions: a sibling of the draft folder, as in
-# debugger/bathing_water/README.md's layout (…bwd.draft / …bwd.versions).
-VERSIONS_FOLDER = "versions"
-
-# The tag update_latest_release puts on the views it creates (and removes from
-# everything under the Area's versions folder); publish copies the views that carry it.
-PUBLIC_TAG = "#public"
-# Where publish copies them: PUBLIC_ROOT.<the view's full catalog path>, so
-# catalog.a.b.c.v lands at "public_s3"."dh-prod-data-public"."catalog"."a"."b"."c"."v".
-PUBLIC_ROOT = "public_s3.dh-prod-data-public"
-
-# The Area's own folders publish never copies from: work in progress, the
-# frozen versions, and the shared reference data.
-REFERENCE_FOLDER = "reference"
-# Either spelling is a dataflow's reference folder.
-_REFERENCE_FOLDERS = (REFERENCE_FOLDER, "references")
-_NOT_PUBLISHED = (DRAFT_FOLDER, VERSIONS_FOLDER, *_REFERENCE_FOLDERS)
+_REFERENCE_FOLDERS = REFERENCE_FOLDERS
 
 _ROOT_SOURCE = "catalog"
-# This deployment's one real top-level source/space (see e.g. the "catalog." prefix
-# on every real path in debugger/test_catalog_magic.ipynb's TEST_ROOT) — a bare path
-# starting with it is therefore unambiguously absolute, context or not; see
+# The Dremio deployment's one real top-level source/space — the root a session
+# uses when its catalog doesn't name one (`CatalogBackend.root`). A bare path
+# starting with the root is unambiguously absolute, context or not; see
 # `_resolve_path`.
 
 
@@ -176,62 +180,21 @@ def _dotted(path: str) -> str:
     return ".".join(segment for segment in path.split("/") if segment)
 
 
-def _drop_entry(catalog: Catalog, path: str, *, idempotency_key: str) -> None:
-    """Drop whatever entity (table or view) now sits at `path`.
-
-    Used to undo a fresh `data_copy`. Reaches into `operations`' own private
-    helpers (`_entry_kind`, `_quote_path`) rather than a public op, because
-    the public `deleteview`/`deletetable` (via `Catalog`) run over REST, not
-    Flight — this needs to stay on `catalog._flight_executor` like the
-    `data_copy`/`data_move` it's undoing. Acceptable here since this module
-    lives in the same package as `operations.py`.
-    """
-    executor = catalog._flight_executor  # noqa: SLF001 — same-package internal, see docstring
-    kind = operations._entry_kind(executor, path, idempotency_key=idempotency_key)  # noqa: SLF001
-    executor.execute(
-        f"DROP {kind} IF EXISTS {operations._quote_path(path)}",  # noqa: SLF001
-        idempotency_key=idempotency_key,
-    )
-
-
-def _quote(path: str) -> str:
-    return operations._quote_path(path)  # noqa: SLF001 — same-package internal, as in _drop_entry
-
-
-def _quote_name(column: str) -> str:
-    """A column name as a quoted SQL identifier."""
-    return '"' + column.replace('"', '""') + '"'
-
-
-def _published_rows(executor: SqlExecutor, table: str, *, idempotency_key: str) -> int:
-    """``COUNT(*)`` of a table `publish` just created — proof Dremio can read it."""
-    try:
-        rows = executor.fetch_all(
-            f'SELECT COUNT(*) AS "row_count" FROM {_quote(table)}',
-            idempotency_key=idempotency_key,
-        )
-        return int(rows[0]["row_count"])
-    except (EngineStartingError, CatalogAuthError):
-        raise
-    except Exception as exc:
-        raise CatalogOperationError(f"{table!r} was not created successfully: {exc}") from exc
-
-
-def _create_folders(catalog: Catalog, folder: str | None) -> list[str]:
+def _create_folders(catalog: CatalogBackend, folder: str | None) -> list[str]:
     """Create every missing level of `folder` (if any); the levels created, top first."""
     if folder is None:
         return []
-    return catalog._catalog_rest.ensure_folder_path(folder)  # noqa: SLF001 — as in _drop_entry
+    return catalog.ensure_folder_path(folder)
 
 
-def _delete_folders(catalog: Catalog, folders: list[str], *, idempotency_key: str) -> None:
+def _delete_folders(catalog: CatalogBackend, folders: list[str], *, idempotency_key: str) -> None:
     """Undo `_create_folders`: delete the levels it created, deepest first."""
     for folder in reversed(folders):
         catalog.deletefolder(folder, idempotency_key=idempotency_key)
 
 
 def _plan_version_views(
-    catalog: Catalog,
+    catalog: CatalogBackend,
     dataflow: str,
     version: str,
     overwrite: bool,
@@ -241,14 +204,11 @@ def _plan_version_views(
     """``(table, view, view_exists)`` for every table in `version` — see
     `CatalogSession.update_latest_release`. Checks every target first, so nothing
     is created when one of them is refused; skipped views go into `notes`."""
-    executor = catalog._executor  # noqa: SLF001 — same-package internal, as in _drop_entry
     plan: list[tuple[str, str, bool]] = []
     problems: list[str] = []
-    for number, source in enumerate(
-        catalog._catalog_rest.list_datasets(version.split(".")), start=1  # noqa: SLF001
-    ):
+    for number, source in enumerate(catalog.list_datasets(version), start=1):
         check_key = f"{key}-check-{number}"
-        if operations._entry_kind(executor, source, idempotency_key=check_key) == "VIEW":  # noqa: SLF001
+        if catalog.entry_kind(source, idempotency_key=check_key) == "VIEW":
             notes.append(f"skipped {source!r}: view — only tables get a view")
             continue
         relative = source[len(version) + 1 :]
@@ -256,9 +216,9 @@ def _plan_version_views(
             problems.append(f"{source!r} would put its view inside {dataflow}.{relative}")
             continue
         target = f"{dataflow}.{relative}"
-        existed = operations._entry_exists(executor, target, idempotency_key=check_key)  # noqa: SLF001
+        existed = catalog.entry_exists(target, idempotency_key=check_key)
         if existed:
-            kind = operations._entry_kind(executor, target, idempotency_key=check_key)  # noqa: SLF001
+            kind = catalog.entry_kind(target, idempotency_key=check_key)
             if kind == "TABLE":
                 problems.append(f"{target!r} is a table — a view never replaces one")
             elif not overwrite:
@@ -271,7 +231,7 @@ def _plan_version_views(
     return plan
 
 
-def _add_tag(catalog: Catalog, path: str, tag: str, *, idempotency_key: str) -> None:
+def _add_tag(catalog: CatalogBackend, path: str, tag: str, *, idempotency_key: str) -> None:
     """Add `tag` to `path`'s tags, keeping the others."""
     tags = catalog.gettagsfrom(path, idempotency_key=f"{idempotency_key}-read")
     if tag not in tags:
@@ -279,12 +239,16 @@ def _add_tag(catalog: Catalog, path: str, tag: str, *, idempotency_key: str) -> 
 
 
 def _remove_tag_under(
-    catalog: Catalog, folder: str, tag: str, removed: list[tuple[str, list[str]]], *, key: str
+    catalog: CatalogBackend,
+    folder: str,
+    tag: str,
+    removed: list[tuple[str, list[str]]],
+    *,
+    key: str,
 ) -> None:
     """Remove `tag` from every table and view under `folder`, appending
     ``(path, tags before)`` to `removed` as it goes, so an undo can restore them."""
-    rest = catalog._catalog_rest  # noqa: SLF001 — same-package internal, as in _drop_entry
-    for number, path in enumerate(rest.list_datasets(folder.split(".")), start=1):
+    for number, path in enumerate(catalog.list_datasets(folder), start=1):
         tags = catalog.gettagsfrom(path, idempotency_key=f"{key}-{number}-read")
         if tag in tags:
             catalog.settagsto(
@@ -335,207 +299,6 @@ def _partition_plan(
     return plan
 
 
-def _view_columns(executor: SqlExecutor, view: str, *, idempotency_key: str) -> list[str]:
-    """The column names of `view`, in order, from ``INFORMATION_SCHEMA."COLUMNS"``."""
-    schema, _, leaf = view.rpartition(".")
-    quote = operations._quote_literal  # noqa: SLF001 — same-package internal
-    rows = executor.fetch_all(
-        'SELECT "COLUMN_NAME" FROM INFORMATION_SCHEMA."COLUMNS" '
-        f'WHERE "TABLE_SCHEMA" = {quote(schema)} AND "TABLE_NAME" = {quote(leaf)} '
-        'ORDER BY "ORDINAL_POSITION"',
-        idempotency_key=idempotency_key,
-    )
-    return [str(row["COLUMN_NAME"]) for row in rows]
-
-
-def _plan_publish(
-    catalog: Catalog,
-    area: str,
-    target_root: str,
-    overwrite: bool,
-    partitions: tuple[str, ...] | dict[str, tuple[str, ...]],
-    key: str,
-    notes: list[str],
-) -> list[tuple[str, str, bool, tuple[str, ...]]]:
-    """``(view, target, target_exists, partition columns)`` for every
-    `PUBLIC_TAG` view under `area` outside its draft, versions and reference
-    folders — see `CatalogSession.publish`. Checks every target and every
-    partition field first, so nothing is copied when one is refused."""
-    executor = catalog._executor  # noqa: SLF001 — same-package internal, as in _drop_entry
-    rest = catalog._catalog_rest  # noqa: SLF001
-    internal = tuple(f"{area}.{folder}." for folder in _NOT_PUBLISHED)
-    plan: list[tuple[str, str, bool, tuple[str, ...]]] = []
-    problems: list[str] = []
-    for number, (path, kind) in enumerate(rest.list_dataset_kinds(area.split(".")), start=1):
-        if kind != "VIEW" or path.startswith(internal):
-            continue
-        if PUBLIC_TAG not in rest.get_tags(path):
-            notes.append(f"skipped {path!r}: no {PUBLIC_TAG} tag")
-            continue
-        relative = path[len(area) + 1 :]
-        target = f"{target_root}.{relative}"
-        existed = operations._entry_exists(  # noqa: SLF001
-            executor, target, idempotency_key=f"{key}-check-{number}"
-        )
-        if existed and not overwrite:
-            problems.append(f"{target!r} already exists — pass overwrite=True")
-        fields = partitions.get(relative, ()) if isinstance(partitions, dict) else partitions
-        columns: tuple[str, ...] = ()
-        if fields:
-            # Dremio matches column names ignoring case; use the view's own spelling.
-            known = {
-                name.lower(): name
-                for name in _view_columns(
-                    executor, path, idempotency_key=f"{key}-columns-{number}"
-                )
-            }
-            missing = [field for field in fields if field.lower() not in known]
-            if missing:
-                problems.append(
-                    f"{path!r} has no field(s) {', '.join(missing)} to partition by "
-                    f"(its fields: {', '.join(known.values()) or 'none'})"
-                )
-            columns = tuple(known.get(field.lower(), field) for field in fields)
-        plan.append((path, target, existed, columns))
-    if isinstance(partitions, dict):
-        published = {view[len(area) + 1 :] for view, *_ in plan}
-        unknown = sorted(set(partitions) - published)
-        if unknown:
-            problems.append(
-                "partition_by names view(s) that are not published: "
-                + ", ".join(repr(view) for view in unknown)
-            )
-    if problems:
-        raise CatalogOperationError("nothing published: " + "; ".join(problems))
-    if not plan:
-        raise CatalogOperationError(
-            f"{area!r} has no views tagged {PUBLIC_TAG!r} — run update_latest_release first"
-        )
-    return plan
-
-
-# Where publish keeps a copy of each table it replaces until the publish is done:
-# a sibling of the Area's own folder in the bucket.
-_BACKUP_SUFFIX = "__publish_backup"
-
-
-class _Publication:
-    """One `CatalogSession.publish` run: back up, copy, verify — or roll back.
-
-    `run` first backs up every target that already exists, then publishes each
-    view. Any failure drops every table it touched, restores the replaced ones
-    from their backups and raises `CatalogOperationError`; the backups are
-    dropped at the end either way, unless one could not be restored."""
-
-    def __init__(self, executor: SqlExecutor, backup_root: str, key: str) -> None:
-        self._executor = executor
-        self._target_root, _, _ = backup_root.partition(_BACKUP_SUFFIX)
-        self._backup_root = backup_root
-        self._key = key
-        self._statement = 0
-        self.touched: list[str] = []  # targets dropped or created, in order
-        self.backups: list[tuple[str, str]] = []  # (target, its backup)
-        self.created: list[str] = []  # targets that did not exist before
-
-    def run(
-        self, plan: list[tuple[str, str, bool, tuple[str, ...]]], notes: list[str]
-    ) -> None:
-        current = "the backups"
-        try:
-            for _, target, existed, _ in plan:
-                if existed:
-                    current = f"the backup of {target!r}"
-                    backup = self._backup_of(target)
-                    self.backups.append((target, backup))
-                    self._copy(target, backup, ())
-            for view, target, existed, columns in plan:
-                current = f"{view!r} to {target!r}"
-                self.touched.append(target)
-                rows = self._copy(view, target, columns)
-                if not existed:
-                    self.created.append(target)
-                action = "replaced" if existed else "copied"
-                by = f", partitioned by {', '.join(columns)}" if columns else ""
-                notes.append(f"{action} {target!r} from {view!r} ({rows} rows{by})")
-        except Exception as exc:
-            kept = self._roll_back()
-            restored = len(self.backups) - len(kept)
-            outcome = (
-                f"rolled back: every table it touched was dropped and {restored} replaced "
-                "table(s) restored"
-                if not kept
-                else "rollback incomplete — restore these by hand from their backups: "
-                + "; ".join(f"{target!r} from {backup!r}" for target, backup in kept)
-            )
-            raise CatalogOperationError(f"publishing {current} failed: {exc}; {outcome}") from exc
-        problems = self._drop_backups([backup for _, backup in self.backups])
-        notes.extend(f"could not drop backup {problem}" for problem in problems)
-
-    def drop_published(self) -> None:
-        """Undo: drop the tables this publish created (only reversible ones)."""
-        for table in reversed(self.created):
-            self._sql(f"DROP TABLE IF EXISTS {_quote(table)}")
-
-    # -- internals ----------------------------------------------------------
-
-    def _backup_of(self, target: str) -> str:
-        return f"{self._backup_root}{target[len(self._target_root) :]}"
-
-    def _sql(self, statement: str) -> None:
-        self._statement += 1
-        self._executor.execute(statement, idempotency_key=f"{self._key}-{self._statement}")
-
-    def _copy(self, source: str, target: str, columns: tuple[str, ...]) -> int:
-        """Drop `target`, create it from `source` as Parquet, refresh it and
-        return its row count — raising if any of that fails."""
-        self._sql(f"DROP TABLE IF EXISTS {_quote(target)}")
-        partition = (
-            f"PARTITION BY ({', '.join(_quote_name(c) for c in columns)}) " if columns else ""
-        )
-        self._sql(
-            f"CREATE TABLE {_quote(target)} {partition}"
-            f"STORE AS (type => 'parquet') AS SELECT * FROM {_quote(source)}"
-        )
-        self._sql(f"ALTER TABLE {_quote(target)} REFRESH METADATA AUTO PROMOTION")
-        self._statement += 1
-        return _published_rows(
-            self._executor, target, idempotency_key=f"{self._key}-{self._statement}"
-        )
-
-    def _roll_back(self) -> list[tuple[str, str]]:
-        """Drop what was touched, restore what was replaced; the
-        ``(target, backup)`` pairs that could not be restored (kept)."""
-        for table in reversed(self.touched):
-            try:
-                self._sql(f"DROP TABLE IF EXISTS {_quote(table)}")
-            except Exception:  # noqa: BLE001, S112 — restoring below matters more
-                continue
-        replaced = set(self.touched)
-        kept: list[tuple[str, str]] = []
-        restored: list[str] = []
-        for target, backup in self.backups:
-            if target not in replaced:
-                restored.append(backup)  # never dropped: only its backup needs removing
-                continue
-            try:
-                self._copy(backup, target, ())
-                restored.append(backup)
-            except Exception:  # noqa: BLE001 — reported by the caller, backup kept
-                kept.append((target, backup))
-        self._drop_backups(restored)
-        return kept
-
-    def _drop_backups(self, backups: list[str]) -> list[str]:
-        """Drop `backups`; a ``'path': error`` for each that failed."""
-        problems: list[str] = []
-        for backup in backups:
-            try:
-                self._sql(f"DROP TABLE IF EXISTS {_quote(backup)}")
-            except Exception as exc:  # noqa: BLE001 — a leftover backup is reported, not fatal
-                problems.append(f"{backup!r}: {exc}")
-        return problems
-
-
 class CatalogSession:
     """Queue catalog verbs against `catalog`, then `commit()` them as one batch.
 
@@ -553,8 +316,14 @@ class CatalogSession:
     class exists to hide (see the design doc's "must be fully encapsulated").
     """
 
-    def __init__(self, catalog: Catalog) -> None:
+    # Class-level default, so a session built without __init__ (tests do) still resolves.
+    _root: str = _ROOT_SOURCE
+
+    def __init__(self, catalog: CatalogBackend) -> None:
         self._catalog = catalog
+        # The first segment of every absolute path: "catalog" on Dremio, the
+        # catalog's own name ("eea_lakehouse") on Polaris.
+        self._root = getattr(catalog, "root", None) or _ROOT_SOURCE
         self._id = uuid.uuid4().hex[:8]
         self._steps: list[_Step] = []
         self._next_step = 1
@@ -564,7 +333,7 @@ class CatalogSession:
         # they've ever had a chance to set one deliberately. use(None)/
         # use("") reset back here explicitly; only set_context(None) can
         # still clear it to no context at all.
-        self._context: str | None = _ROOT_SOURCE
+        self._context: str | None = self._root
 
     def __repr__(self) -> str:
         return f"CatalogSession(pending={len(self._steps)})"
@@ -577,7 +346,8 @@ class CatalogSession:
         """Set the "current" catalog path — a later relative path (a leading
         `.`, e.g. `.water_temperature`) resolves against this. `None` clears
         it to no context at all (unlike `use(None)`/`use("")`, which reset to
-        `_ROOT_SOURCE` instead — see `use`'s own docstring for why). `path`
+        the catalog root (`CatalogBackend.root`) instead — see `use`'s own docstring
+        for why). `path`
         here is always taken literally, even if it itself starts with `.` —
         same as `use`, which differs only in that `None`/`""` handling, plus
         also making a live existence check (see `use`'s own docstring).
@@ -602,7 +372,7 @@ class CatalogSession:
     def use(self, path: str | None) -> CatalogSession:
         """Set the current path for every call after this one — same as
         `set_context`, plus a live existence check (below) and different
-        `None`/`""` handling: either one resets context to `_ROOT_SOURCE`
+        `None`/`""` handling: either one resets context to the catalog root (`CatalogBackend.root`)
         (the catalog root — the same starting point a freshly built session
         already has), rather than clearing it to no context at all the way
         `set_context(None)` still does (see that method's own docstring for
@@ -627,11 +397,11 @@ class CatalogSession:
         root always exists.
         """
         if path is None or path == "":
-            self._context = _ROOT_SOURCE
+            self._context = self._root
             return self
         path = _dotted(path)
         try:
-            found = self._catalog._catalog_rest.exists(path)  # noqa: SLF001 — see module docstring
+            found = self._catalog.exists(path)
         except (EngineStartingError, CatalogAuthError) as exc:
             raise CatalogSessionError(f"could not check whether {path!r} exists: {exc}") from exc
         if not found:
@@ -641,10 +411,10 @@ class CatalogSession:
 
     def get_context(self) -> str | None:
         """The current path — see `use`/`set_context`, the only two ways
-        it changes after construction. Starts at `_ROOT_SOURCE` (the
+        it changes after construction. Starts at the catalog root (`CatalogBackend.root`) (the
         catalog root) for a freshly built session, never `None` — `None`
         only after an explicit `set_context(None)`. `use(None)`/`use("")`
-        reset it back to `_ROOT_SOURCE` instead, rather than to `None`."""
+        reset it back to the catalog root (`CatalogBackend.root`) instead, rather than to `None`."""
         return self._context
 
     def _resolve_path(self, path: str) -> str:
@@ -658,7 +428,8 @@ class CatalogSession:
         same way too (`"water_temperature"` -> `f"{context}.water_temperature"`,
         same as `".water_temperature"`) — the dot is optional sugar there,
         not a marker that distinguishes relative from absolute. A bare path
-        starting with `_ROOT_SOURCE` (e.g. `"catalog.other_root.table"`) is
+        starting with the catalog root (`CatalogBackend.root`, e.g.
+        `"catalog.other_root.table"`) is
         the one unambiguous exception: real absolute paths in this
         deployment always start there, so it's taken literally as absolute
         even with a context already set, rather than getting appended to
@@ -666,7 +437,7 @@ class CatalogSession:
         relative path. Every verb resolves this way, including `data_copy`/
         `data_move`/`create_view`'s two paths (each resolved independently
         against the *same* current context) — since a genuinely absolute
-        path in this deployment always starts with `_ROOT_SOURCE`, pairing
+        path in this deployment always starts with the catalog root (`CatalogBackend.root`), pairing
         a relative one with an unrelated absolute one in the same call is
         already unambiguous without needing a dot on the absolute side too.
         Otherwise, a bare path is only ever taken literally as absolute
@@ -692,7 +463,7 @@ class CatalogSession:
         if path.startswith("./"):
             path = f".{path[2:]}"  # "./name" means the same thing as ".name"
         if not path.startswith("."):
-            is_root_absolute = path == _ROOT_SOURCE or path.startswith(f"{_ROOT_SOURCE}.")
+            is_root_absolute = path == self._root or path.startswith(f"{self._root}.")
             if self._context is None or is_root_absolute:
                 return path
             path = f".{path}"
@@ -775,7 +546,7 @@ class CatalogSession:
         source_path = self._resolve_path(source_path)
         target_path, folder = self._resolve_target(source_path, target_path)
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
             created = _create_folders(catalog, folder)
             try:
                 catalog.datacopy(
@@ -792,7 +563,7 @@ class CatalogSession:
                 raise _Irreversible("overwrote an existing target; its previous content is gone")
 
             def undo() -> None:
-                _drop_entry(catalog, target_path, idempotency_key=f"{key}-undo")
+                catalog.drop_entry(target_path, idempotency_key=f"{key}-undo")
                 _delete_folders(catalog, created, idempotency_key=f"{key}-undo-folder")
 
             return undo
@@ -821,7 +592,7 @@ class CatalogSession:
         source_path = self._resolve_path(source_path)
         target_path, folder = self._resolve_target(source_path, target_path)
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
             created = _create_folders(catalog, folder)
             try:
                 catalog.datamove(
@@ -933,7 +704,7 @@ class CatalogSession:
             lambda catalog, key: None,  # replaced below, once `step` exists to report into
         )
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
             result = catalog.createversion(
                 source_path,
                 version_name,
@@ -968,7 +739,7 @@ class CatalogSession:
                     catalog.deletefolder(created_top, cascade=True, idempotency_key=f"{key}-undo")
                     return
                 for number, table in enumerate(new_tables, start=1):
-                    _drop_entry(catalog, table, idempotency_key=f"{key}-undo-{number}")
+                    catalog.drop_entry(table, idempotency_key=f"{key}-undo-{number}")
 
             return undo
 
@@ -1032,7 +803,7 @@ class CatalogSession:
             return ".".join(segments[: nearest + 1])
         candidate = f"{self._context}.{DRAFT_FOLDER}"
         try:
-            found = self._catalog._catalog_rest.exists(candidate)  # noqa: SLF001
+            found = self._catalog.exists(candidate)
         except (EngineStartingError, CatalogAuthError) as exc:
             raise CatalogSessionError(
                 f"could not check whether {candidate!r} exists: {exc}"
@@ -1098,7 +869,7 @@ class CatalogSession:
             lambda catalog, key: None,  # replaced below, once `step` exists to report into
         )
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
             plan = _plan_version_views(catalog, dataflow, version, overwrite, key, step.notes)
             new_views: list[str] = []
             new_folders: list[str] = []
@@ -1108,7 +879,7 @@ class CatalogSession:
                 for number, (path, tags) in enumerate(untagged, start=1):
                     catalog.settagsto(path, tags, idempotency_key=f"{key}-undo-tag-{number}")
                 for number, view in enumerate(new_views, start=1):
-                    _drop_entry(catalog, view, idempotency_key=f"{key}-undo-{number}")
+                    catalog.drop_entry(view, idempotency_key=f"{key}-undo-{number}")
                 for folder in reversed(new_folders):
                     catalog.deletefolder(folder, idempotency_key=f"{key}-undo-folder")
 
@@ -1116,7 +887,7 @@ class CatalogSession:
                 for number, (source, target, existed) in enumerate(plan, start=1):
                     parent = operations._parent_path(target)  # noqa: SLF001
                     if parent is not None and parent != dataflow:
-                        new_folders.extend(catalog._catalog_rest.ensure_folder_path(parent))  # noqa: SLF001
+                        new_folders.extend(catalog.ensure_folder_path(parent))
                     catalog.createview(
                         source, target, overwrite=existed, idempotency_key=f"{key}-{number}"
                     )
@@ -1211,12 +982,12 @@ class CatalogSession:
         any table is irreversible (see `CatalogCommitError`)."""
         partitions = _partition_plan(partition_by)
         area = self._require_publish_dataflow(path)
-        target_root = f"{PUBLIC_ROOT}.{area}"
+        target_root = self._catalog.publish_target(area)
         if partitions:
             # Fields are checked now, so a typo fails here rather than at commit.
             try:
-                _plan_publish(
-                    self._catalog, area, target_root, True, partitions, self._key("-fields"), []
+                self._catalog.check_publish(
+                    area, partitions, idempotency_key=self._key("-fields")
                 )
             except (CatalogOperationError, EngineStartingError, CatalogAuthError) as exc:
                 raise CatalogSessionError(str(exc)) from exc
@@ -1225,20 +996,17 @@ class CatalogSession:
             lambda catalog, key: None,  # replaced below, once `step` exists to report into
         )
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
-            plan = _plan_publish(
-                catalog, area, target_root, overwrite, partitions, key, step.notes
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
+            replaced, drop_published = catalog.publish_dataflow(
+                area,
+                overwrite=overwrite,
+                partitions=partitions,
+                idempotency_key=key,
+                notes=step.notes,
             )
-            publication = _Publication(
-                catalog._flight_executor,  # noqa: SLF001 — Flight, as Catalog.datacopy
-                f"{target_root}{_BACKUP_SUFFIX}",
-                key,
-            )
-            publication.run(plan, step.notes)
-            replaced = sum(existed for _, _, existed, _ in plan)
             if replaced:
                 raise _Irreversible(f"replaced {replaced} published table(s)")
-            return publication.drop_published
+            return drop_published
 
         step.run = run
         self._steps.append(step)
@@ -1252,11 +1020,11 @@ class CatalogSession:
             if not isinstance(path, str) or not path.strip(" ./"):
                 raise CatalogSessionError(f"path must be a catalog folder path, not {path!r}")
             dataflow = self._resolve_path(path.strip())
-        elif self._context is None or self._context == _ROOT_SOURCE:
+        elif self._context is None or self._context == self._root:
             raise CatalogSessionError(
                 "no dataflow folder: run %catalog use(...) on the dataflow folder (the one with "
                 "draft, versions and reference folders) first, or pass path=, e.g. "
-                'publish(path="catalog.<domain>.<subdomain>.<dataflow>")'
+                f'publish(path="{self._root}.<domain>.<subdomain>.<dataflow>")'
             )
         else:
             dataflow = self._context
@@ -1295,7 +1063,7 @@ class CatalogSession:
     def _is_folder(self, path: str) -> bool:
         """Whether `path` is a folder, checked against Dremio now."""
         try:
-            return self._catalog._catalog_rest.is_folder(path)  # noqa: SLF001
+            return self._catalog.is_folder(path)
         except (EngineStartingError, CatalogAuthError) as exc:
             raise CatalogSessionError(f"could not check whether {path!r} exists: {exc}") from exc
 
@@ -1304,7 +1072,7 @@ class CatalogSession:
         if self._context is None:
             raise CatalogSessionError(
                 "no context is set — use() the Area folder "
-                f"({_ROOT_SOURCE}.<domain>.<subdomain>.<area>) first"
+                f"({self._root}.<domain>.<subdomain>.<area>) first"
             )
         return self._context
 
@@ -1330,7 +1098,7 @@ class CatalogSession:
         source_path = self._resolve_path(source_path)
         target_path = self._resolve_path(target_path)
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
             catalog.createview(
                 source_path,
                 target_path,
@@ -1342,7 +1110,7 @@ class CatalogSession:
                 raise _Irreversible("overwrote an existing target; its previous content is gone")
 
             def undo() -> None:
-                _drop_entry(catalog, target_path, idempotency_key=f"{key}-undo")
+                catalog.drop_entry(target_path, idempotency_key=f"{key}-undo")
 
             return undo
 
@@ -1357,7 +1125,7 @@ class CatalogSession:
         context — see `set_context`. Does not change the context itself — only `use` does that."""
         path = self._resolve_path(path)
 
-        def run(catalog: Catalog, key: str) -> _Undo:
+        def run(catalog: CatalogBackend, key: str) -> _Undo:
             existing = catalog.gettagsfrom(path, idempotency_key=f"{key}-read")
             catalog.settagsto(path, tags, idempotency_key=key)
 
@@ -1377,7 +1145,7 @@ class CatalogSession:
         context — see `set_context`. Does not change the context itself — only `use` does that."""
         path = self._resolve_path(path)
 
-        def run(catalog: Catalog, key: str) -> _Undo:
+        def run(catalog: CatalogBackend, key: str) -> _Undo:
             existing = catalog.gettagsfrom(path, idempotency_key=f"{key}-read")
             catalog.deletetags(path, tags, idempotency_key=key)
 
@@ -1404,7 +1172,7 @@ class CatalogSession:
         context — see `set_context`. Does not change the context itself — only `use` does that."""
         path = self._resolve_path(path)
 
-        def run(catalog: Catalog, key: str) -> _Undo:
+        def run(catalog: CatalogBackend, key: str) -> _Undo:
             existing = _read_wiki_or_none(catalog, path, idempotency_key=f"{key}-read")
             catalog.setwikito(path, text, tags=tags, idempotency_key=key)
 
@@ -1428,7 +1196,7 @@ class CatalogSession:
         context — see `set_context`. Does not change the context itself — only `use` does that."""
         path = self._resolve_path(path)
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
             existing = _read_wiki_or_none(catalog, path, idempotency_key=f"{key}-read")
             catalog.deletewiki(path, idempotency_key=key)
             if existing is None:
@@ -1452,8 +1220,8 @@ class CatalogSession:
         `use` does that."""
         path = self._resolve_path(path)
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
-            already_there = catalog._catalog_rest.exists(path)  # noqa: SLF001 — see module docstring
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
+            already_there = catalog.exists(path)
             catalog.createfolder(path, create_parents=create_parents, idempotency_key=key)
             if already_there:
                 return None
@@ -1476,7 +1244,7 @@ class CatalogSession:
         there's nothing meaningful to navigate into once it's deleted."""
         path = self._resolve_path(path)
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
             catalog.deletefolder(path, cascade=cascade, idempotency_key=key)
             raise _Irreversible("deleted folder contents cannot be recreated")
 
@@ -1496,8 +1264,8 @@ class CatalogSession:
         there's nothing meaningful to navigate into once it's deleted."""
         path = self._resolve_path(path)
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
-            if not catalog._catalog_rest.exists(path):  # noqa: SLF001 — see module docstring
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
+            if not catalog.exists(path):
                 raise CatalogOperationError(f"{path!r} does not exist")
             catalog.deleteview(path, idempotency_key=key)
             raise _Irreversible("dropped view's definition cannot be recreated")
@@ -1518,8 +1286,8 @@ class CatalogSession:
         there's nothing meaningful to navigate into once it's deleted."""
         path = self._resolve_path(path)
 
-        def run(catalog: Catalog, key: str) -> _Undo | None:
-            if not catalog._catalog_rest.exists(path):  # noqa: SLF001 — see module docstring
+        def run(catalog: CatalogBackend, key: str) -> _Undo | None:
+            if not catalog.exists(path):
                 raise CatalogOperationError(f"{path!r} does not exist")
             catalog.deletetable(path, idempotency_key=key)
             raise _Irreversible("dropped table's data cannot be recreated")
@@ -1577,7 +1345,7 @@ class CatalogSession:
         else:
             path = self._resolve_path(path)
         return CatalogListing(
-            self._catalog._catalog_rest.list_dataset_kinds(path.split("."))  # noqa: SLF001
+            self._catalog.list_dataset_kinds(path)
         )
 
     def schema(self, path: str) -> TableInfo:
@@ -1591,11 +1359,7 @@ class CatalogSession:
         `path` may be relative — with or without a leading `.` — to the session's current
         context — see `set_context`."""
         path = self._resolve_path(path)
-        operations._require_table_or_view(  # noqa: SLF001 — see module docstring
-            self._catalog._catalog_rest,  # noqa: SLF001
-            path,
-            "schema",
-        )
+        self._catalog.require_table_or_view(path, "schema")
         return self._catalog.gettableitemsfrom(path, idempotency_key=self._key())
 
     # -- commit -------------------------------------------------------------

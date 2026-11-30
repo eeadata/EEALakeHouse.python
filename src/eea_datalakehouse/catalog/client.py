@@ -37,7 +37,8 @@ from typing import Any, Literal
 
 import pyarrow as pa
 
-from . import foldertree, operations, retry_state
+from . import dremio_publish, foldertree, operations, retry_state
+from .backend import Partitions, PublishOutcome
 from .foldertree import FolderTransferReport, FolderTree, ProgressCallback
 from .operations import CatalogEntry, TableInfo, VersionResult, ViewDefinition
 from .rest import CatalogRestClient
@@ -53,6 +54,10 @@ from .sql import (
 # Which operations' retries must go back over Flight rather than REST — kept
 # in sync with which methods below pass self._flight_executor.
 _FLIGHT_OPERATIONS = frozenset({"datacopy", "datamove", "createversion"})
+
+# This deployment's one real top-level Dremio source/space (see e.g. the "catalog."
+# prefix on every real path in debugger/test_catalog_magic.ipynb's TEST_ROOT).
+DREMIO_ROOT = "catalog"
 
 _open_catalogs: weakref.WeakSet[Catalog] = weakref.WeakSet()
 _signal_lock = threading.Lock()
@@ -158,6 +163,96 @@ class Catalog:
     def __repr__(self) -> str:
         # No token here, same reasoning as IngestClient's own __repr__.
         return f"Catalog(executor={self._executor!r}, flight_executor={self._flight_executor!r})"
+
+    # --- the CatalogBackend surface `CatalogSession` uses (see backend.py) ---
+    # Thin, public names for what the session used to reach into
+    # `_catalog_rest`/`_executor`/`_flight_executor` for; the behaviour is
+    # exactly that of the call each one wraps.
+
+    root = DREMIO_ROOT
+
+    def exists(self, path: str) -> bool:
+        return self._catalog_rest.exists(path)
+
+    def is_folder(self, path: str) -> bool:
+        return self._catalog_rest.is_folder(path)
+
+    def list_datasets(self, path: str) -> list[str]:
+        return self._catalog_rest.list_datasets(path.split("."))
+
+    def list_dataset_kinds(self, path: str) -> list[tuple[str, str]]:
+        return self._catalog_rest.list_dataset_kinds(path.split("."))
+
+    def ensure_folder_path(self, folder: str) -> list[str]:
+        return self._catalog_rest.ensure_folder_path(folder)
+
+    def entry_kind(self, path: str, *, idempotency_key: str) -> Literal["TABLE", "VIEW"]:
+        return operations._entry_kind(  # noqa: SLF001 — same-package internal
+            self._executor, path, idempotency_key=idempotency_key
+        )
+
+    def entry_exists(self, path: str, *, idempotency_key: str) -> bool:
+        return operations._entry_exists(  # noqa: SLF001 — same-package internal
+            self._executor, path, idempotency_key=idempotency_key
+        )
+
+    def require_table_or_view(self, path: str, verb: str) -> None:
+        operations._require_table_or_view(self._catalog_rest, path, verb)  # noqa: SLF001
+
+    def drop_entry(self, path: str, *, idempotency_key: str) -> None:
+        """Drop whatever table or view is at `path` — over Flight, like the
+        `datacopy`/`datamove` it usually undoes (the public `deleteview`/
+        `deletetable` go over REST instead)."""
+        executor = self._flight_executor
+        kind = operations._entry_kind(executor, path, idempotency_key=idempotency_key)  # noqa: SLF001
+        executor.execute(
+            f"DROP {kind} IF EXISTS {operations._quote_path(path)}",  # noqa: SLF001
+            idempotency_key=idempotency_key,
+        )
+
+    def publish_target(self, area: str) -> str:
+        return f"{dremio_publish.PUBLIC_ROOT}.{area}"
+
+    def check_publish(self, area: str, partitions: Partitions, *, idempotency_key: str) -> None:
+        dremio_publish.plan_publish(
+            self._executor,
+            self._catalog_rest,
+            area,
+            self.publish_target(area),
+            True,
+            partitions,
+            idempotency_key,
+            [],
+        )
+
+    def publish_dataflow(
+        self,
+        area: str,
+        *,
+        overwrite: bool,
+        partitions: Partitions,
+        idempotency_key: str,
+        notes: list[str],
+    ) -> PublishOutcome:
+        """Copy the dataflow's ``#public`` views to ``PUBLIC_ROOT`` as Parquet
+        (see `CatalogSession.publish`) — planned over REST, copied over Flight."""
+        target_root = self.publish_target(area)
+        plan = dremio_publish.plan_publish(
+            self._executor,
+            self._catalog_rest,
+            area,
+            target_root,
+            overwrite,
+            partitions,
+            idempotency_key,
+            notes,
+        )
+        publication = dremio_publish.Publication(
+            self._flight_executor, f"{target_root}{dremio_publish.BACKUP_SUFFIX}", idempotency_key
+        )
+        publication.run(plan, notes)
+        replaced = sum(existed for _, _, existed, _ in plan)
+        return replaced, publication.drop_published
 
     def __enter__(self) -> Catalog:
         return self
