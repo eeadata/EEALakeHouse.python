@@ -27,7 +27,7 @@ from .errors import CatalogAuthError, CatalogOperationError
 from .layout import NOT_PUBLISHED, PUBLIC_TAG
 from .operations import TableInfo, VersionResult
 from .polaris_rest import PARQUET_FORMAT, PolarisHttpError, PolarisRestClient
-from .settings import PolarisSettings
+from .settings import PolarisSettings, tls_verify
 
 Kind = Literal["TABLE", "VIEW"]
 EntryType = Literal["table", "view", "parquet"]
@@ -983,7 +983,9 @@ class PolarisCatalog:
     def public(self) -> PublicDataClient:
         """The Document Service's public-data client (built on first use)."""
         if self._public is None:
-            self._public = PublicDataClient(self._settings.dds_base_url)
+            self._public = PublicDataClient(
+                self._settings.dds_base_url, verify=tls_verify(self._settings.ca_file)
+            )
         return self._public
 
     def public_folder(self, path: str) -> str:

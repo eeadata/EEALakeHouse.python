@@ -476,6 +476,7 @@ unchanged). The commands, their arguments and `%%catalog` stay the same.
 | `RUSTFS_ROLE_ARN`, `POLARIS_CATALOG_S3_BUCKET`, `POLARIS_INGEST_S3_PREFIX` | `…/eea-datalakehouse`, namespace's bucket, `_ingestion` | `%ingest`'s own keys and staging area |
 | `FLIGHT_HOST` / `FLIGHT_HOST_PORT` | `localhost` / `8815` | Arrow Flight gateway (`%gpkg`) |
 | `DDS_BASE_URL` | — | Document Service (`%dds`, `publish`) |
+| `LAKEHOUSE_CA_FILE` [`TRINO_CA_FILE`] | the system's CAs | CA of the stack's HTTPS gateway (Polaris, DuckDB and DDS behind it) |
 
 **What is different on Polaris**
 

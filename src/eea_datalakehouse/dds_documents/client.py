@@ -85,6 +85,7 @@ class DocumentsClient:
         keycloak_token: str | None = None,
         timeout: float = DEFAULT_TIMEOUT,
         http_client: httpx.Client | None = None,
+        verify: str | bool = True,
     ) -> None:
         """Signs in with the Dremio PAT in `creds` (``Authorization: Bearer``), or —
         on the Polaris stack — with the user's Keycloak token (``X-Keycloak-Token``,
@@ -94,7 +95,7 @@ class DocumentsClient:
             raise ValueError("DocumentsClient needs either creds or keycloak_token, not both")
         self._base_url = base_url.rstrip("/")
         self._owns_client = http_client is None
-        self._http = http_client or httpx.Client(timeout=timeout)
+        self._http = http_client or httpx.Client(timeout=timeout, verify=verify)
         self._auth_headers = (
             {"X-Keycloak-Token": keycloak_token}
             if keycloak_token is not None

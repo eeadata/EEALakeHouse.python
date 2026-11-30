@@ -41,7 +41,13 @@ from typing import Any
 
 import httpx
 
-from ..catalog.settings import backend_name, polaris_catalog_name, user_token
+from ..catalog.settings import (
+    backend_name,
+    lakehouse_ca_file,
+    polaris_catalog_name,
+    tls_verify,
+    user_token,
+)
 from ..dds_ingestion.credentials import (
     ENV_BASE_URL,
     ENV_PWD,
@@ -327,7 +333,9 @@ class DdsSession:
                         "%dds on Polaris signs in with your Keycloak token: "
                         "KEYCLOAK_ACCESS_TOKEN is not set in the kernel environment"
                     )
-                client = DocumentsClient(url, keycloak_token=token)
+                client = DocumentsClient(
+                    url, keycloak_token=token, verify=tls_verify(lakehouse_ca_file(env))
+                )
             else:
                 client = DocumentsClient(url, load_dds_creds(env))
             self._controller = DdsController(client)

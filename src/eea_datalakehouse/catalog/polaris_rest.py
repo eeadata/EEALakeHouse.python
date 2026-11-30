@@ -36,7 +36,7 @@ from typing import Any
 import httpx
 
 from .errors import CatalogAuthError, CatalogOperationError
-from .settings import PolarisSettings, user_token
+from .settings import PolarisSettings, tls_verify, user_token
 
 SEP = "\x1f"  # between nested namespace parts in Iceberg REST URLs
 DEFAULT_TIMEOUT = 60.0
@@ -109,7 +109,7 @@ class PolarisRestClient:
     ) -> None:
         self._settings = settings
         self._owns_http = http is None
-        self._http = http or httpx.Client(timeout=timeout)
+        self._http = http or httpx.Client(timeout=timeout, verify=tls_verify(settings.ca_file))
         self._token_provider = token_provider
         self._minted: tuple[str, float] | None = None  # (token, renew after)
         self._prefix: str | None = None
@@ -157,6 +157,12 @@ class PolarisRestClient:
             raise CatalogOperationError(
                 f"Polaris can't be reached at {settings.uri}: {exc}"
             ) from exc
+        if response.status_code == 404:
+            raise CatalogAuthError(
+                f"{settings.uri} does not issue Polaris client-credential tokens (a gateway in "
+                "front of Polaris may block them): sign in with KEYCLOAK_ACCESS_TOKEN, or reach "
+                "Polaris directly"
+            )
         if response.status_code >= 400:
             raise CatalogAuthError(
                 f"Polaris refused the client credentials of {settings.client_id!r}: "

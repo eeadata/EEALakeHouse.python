@@ -65,6 +65,20 @@ def polaris_catalog_name(environ: Mapping[str, str] | None = None) -> str:
     return _get(env, "POLARIS_CATALOG", "POLARIS_CATALOG_NAME") or DEFAULT_POLARIS_CATALOG
 
 
+def lakehouse_ca_file(environ: Mapping[str, str] | None = None) -> str | None:
+    """The CA certificate that signs the lakehouse's HTTPS endpoints (its gateway, Trino),
+    when they use their own: ``LAKEHOUSE_CA_FILE``, else ``TRINO_CA_FILE`` (where the
+    stack mounts it in JupyterLab: ``/etc/lakehouse-ca/ca.crt``). None: the system's."""
+    env = os.environ if environ is None else environ
+    path = _get(env, "LAKEHOUSE_CA_FILE", "TRINO_CA_FILE")
+    return os.path.expanduser(path) if path else None
+
+
+def tls_verify(ca_file: str | None) -> str | bool:
+    """What httpx's ``verify`` takes: the CA file when there is one, else the system's."""
+    return ca_file or True
+
+
 def user_token(environ: Mapping[str, str] | None = None) -> str | None:
     """The signed-in user's Keycloak access token (``KEYCLOAK_ACCESS_TOKEN``), or None.
 
@@ -128,6 +142,8 @@ class PolarisSettings:
       ``localhost``/``8815``.
     - ``dds_base_url``: ``DDS_BASE_URL`` — the Document Service, which `publish`
       sends public files through.
+    - ``ca_file``: ``LAKEHOUSE_CA_FILE`` (``TRINO_CA_FILE``) — the CA of the stack's
+      HTTPS gateway, when it has its own; trusted for Polaris, DuckDB and DDS.
 
     The user's own identity, ``KEYCLOAK_ACCESS_TOKEN``, is not stored here —
     see `user_token`, read on every request.
@@ -148,6 +164,7 @@ class PolarisSettings:
     flight_host: str = "localhost"
     flight_port: int = DEFAULT_FLIGHT_PORT
     dds_base_url: str = ""
+    ca_file: str | None = None
 
     @property
     def root(self) -> str:
@@ -199,4 +216,5 @@ class PolarisSettings:
             flight_host=_get(env, "FLIGHT_HOST") or "localhost",
             flight_port=port,
             dds_base_url=_get(env, "DDS_BASE_URL").rstrip("/"),
+            ca_file=lakehouse_ca_file(env),
         )

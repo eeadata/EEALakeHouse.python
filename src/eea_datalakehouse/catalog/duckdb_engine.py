@@ -153,6 +153,10 @@ class DuckDbEngine:
         """The secrets and the ATTACH that `connection` runs, in order."""
         settings = self._settings
         statements: list[str] = []
+        if settings.ca_file:
+            # The stack's own CA (an HTTPS gateway in front of Polaris): trust it, and check.
+            statements.append(f"SET ca_cert_file = {quote_literal(settings.ca_file)}")
+            statements.append("SET enable_server_cert_verification = true")
         if not settings.vended_credentials:
             scheme, _, host = settings.s3_endpoint.partition("://")
             key = (

@@ -465,3 +465,10 @@ def test_generic_tables_not_offered_list_as_empty(status: int) -> None:
         return_value=httpx.Response(status)
     )
     assert _client().list_generic(["water"]) == []
+
+
+@respx.mock
+def test_a_gateway_that_blocks_client_credential_tokens_says_so() -> None:
+    respx.post(f"{URI}/v1/oauth/tokens").mock(return_value=httpx.Response(404))
+    with pytest.raises(CatalogAuthError, match="does not issue Polaris client-credential tokens"):
+        _client(token=None).token()

@@ -184,3 +184,13 @@ def test_query_refusals_are_auth_errors() -> None:
     engine, _ = _engine(connection=FakeConnection(fail_on={"SELECT": "HTTP 403 Forbidden"}))
     with pytest.raises(CatalogAuthError, match="no permission"):
         engine.execute("SELECT 1")
+
+
+def test_the_stacks_own_ca_is_trusted_and_checked() -> None:
+    engine, _ = _engine(PolarisSettings(uri="https://gateway/api/catalog", ca_file="/ca.crt"))
+    statements = engine.setup_statements()
+    assert statements[:2] == [
+        "SET ca_cert_file = '/ca.crt'",
+        "SET enable_server_cert_verification = true",
+    ]
+    assert not any("ca_cert_file" in s for s in _engine()[0].setup_statements())

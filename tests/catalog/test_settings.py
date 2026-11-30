@@ -143,3 +143,21 @@ def test_bad_flight_port() -> None:
 def test_user_token() -> None:
     assert user_token({}) is None
     assert user_token({"KEYCLOAK_ACCESS_TOKEN": " jwt "}) == "jwt"
+
+
+def test_lakehouse_ca_file() -> None:
+    from eea_datalakehouse.catalog.settings import lakehouse_ca_file, tls_verify
+
+    assert lakehouse_ca_file({}) is None
+    assert lakehouse_ca_file({"TRINO_CA_FILE": "/etc/lakehouse-ca/ca.crt"}) == (
+        "/etc/lakehouse-ca/ca.crt"
+    )
+    assert lakehouse_ca_file({"LAKEHOUSE_CA_FILE": "/a.crt", "TRINO_CA_FILE": "/b.crt"}) == "/a.crt"
+    assert (
+        PolarisSettings.from_env(
+            {"POLARIS_URI": "https://g", "LAKEHOUSE_CA_FILE": "/a.crt"}
+        ).ca_file
+        == "/a.crt"
+    )
+    assert tls_verify(None) is True
+    assert tls_verify("/a.crt") == "/a.crt"

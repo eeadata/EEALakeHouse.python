@@ -51,6 +51,7 @@ class PublicDataClient:
         token_provider: Callable[[], str | None] = user_token,
         http: httpx.Client | None = None,
         timeout: float = DEFAULT_TIMEOUT,
+        verify: str | bool = True,
     ) -> None:
         if not base_url:
             raise CatalogOperationError(
@@ -59,7 +60,7 @@ class PublicDataClient:
         self._base_url = base_url.rstrip("/")
         self._token_provider = token_provider
         self._owns_http = http is None
-        self._http = http or httpx.Client(timeout=timeout)
+        self._http = http or httpx.Client(timeout=timeout, verify=verify)
 
     def __repr__(self) -> str:
         return f"PublicDataClient(base_url={self._base_url!r})"
