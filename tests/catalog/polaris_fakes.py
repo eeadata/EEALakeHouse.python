@@ -23,6 +23,23 @@ class FakeEntry:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def view_metadata(
+    sql: str, fields: Sequence[Mapping[str, Any]] = (), dialect: str = "duckdb"
+) -> dict[str, Any]:
+    """Iceberg view metadata with one version holding `sql`."""
+    return {
+        "current-version-id": 1,
+        "versions": [
+            {
+                "version-id": 1,
+                "schema-id": 0,
+                "representations": [{"type": "sql", "sql": sql, "dialect": dialect}],
+            }
+        ],
+        "schemas": [{"schema-id": 0, "type": "struct", "fields": [dict(f) for f in fields]}],
+    }
+
+
 class FakePolarisRest:
     def __init__(self, catalog: str = "eea_lakehouse") -> None:
         self.catalog = catalog
@@ -41,16 +58,26 @@ class FakePolarisRest:
         self.namespaces[tuple(parts)].update(properties)
         return self
 
-    def add_table(self, dotted: str, **properties: str) -> FakePolarisRest:
+    def add_table(
+        self, dotted: str, metadata: dict[str, Any] | None = None, **properties: str
+    ) -> FakePolarisRest:
         *namespace, name = dotted.split(".")
         self.add_namespace(*namespace)
-        self.tables[(tuple(namespace), name)] = FakeEntry(dict(properties))
+        self.tables[(tuple(namespace), name)] = FakeEntry(dict(properties), dict(metadata or {}))
         return self
 
-    def add_view(self, dotted: str, sql: str = "SELECT 1", **properties: str) -> FakePolarisRest:
+    def add_view(
+        self,
+        dotted: str,
+        sql: str = "SELECT 1",
+        fields: Sequence[Mapping[str, Any]] = (),
+        **properties: str,
+    ) -> FakePolarisRest:
         *namespace, name = dotted.split(".")
         self.add_namespace(*namespace)
-        self.views[(tuple(namespace), name)] = FakeEntry(dict(properties), {"sql": sql})
+        self.views[(tuple(namespace), name)] = FakeEntry(
+            dict(properties), view_metadata(sql, fields)
+        )
         return self
 
     def add_parquet(self, dotted: str, location: str = "s3://b/x/") -> FakePolarisRest:
@@ -180,7 +207,7 @@ class FakePolarisRest:
         if (key, name) in self.views or (key, name) in self.tables:
             raise PolarisHttpError(f"{name} already exists", status=409)
         self.views[(key, name)] = FakeEntry(
-            dict(properties or {}), {"sql": sql, "fields": [dict(f) for f in fields]}
+            dict(properties or {}), view_metadata(sql, fields, dialect)
         )
 
     def update_table_properties(

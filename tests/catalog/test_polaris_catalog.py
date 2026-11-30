@@ -8,7 +8,11 @@ from eea_datalakehouse.catalog.duckdb_engine import DuckDbEngine
 from eea_datalakehouse.catalog.errors import CatalogOperationError
 from eea_datalakehouse.catalog.polaris import PolarisCatalog
 from eea_datalakehouse.catalog.polaris_rest import PolarisRestClient
-from eea_datalakehouse.catalog.session import CatalogSession, CatalogSessionError
+from eea_datalakehouse.catalog.session import (
+    CatalogCommitError,
+    CatalogSession,
+    CatalogSessionError,
+)
 from eea_datalakehouse.catalog.settings import PolarisSettings
 
 from .polaris_fakes import FakePolarisRest
@@ -156,8 +160,9 @@ def test_session_use_of_a_missing_path() -> None:
 def test_verbs_not_ported_yet_say_so() -> None:
     catalog, _ = _catalog(_bwd())
     session = CatalogSession(catalog)
-    with pytest.raises(CatalogOperationError, match="not available on the Polaris backend yet"):
-        session.get_wiki(AREA)
+    session.data_copy(f"{AREA}.draft.stations", f"{AREA}.draft.copy")
+    with pytest.raises(CatalogCommitError, match="not available on the Polaris backend yet"):
+        session.commit()
 
 
 def test_magic_builds_a_polaris_session(monkeypatch: pytest.MonkeyPatch) -> None:
