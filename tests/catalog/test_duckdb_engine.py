@@ -201,7 +201,11 @@ def test_the_ca_reaches_the_cursors_streams_run_on() -> None:
     """Found against the live stack: %gpkg streams on cursors, and a session-only
     SET left them without the CA (certificate verification failed)."""
     connection = duckdb.connect()
-    connection.execute("LOAD httpfs")
+    try:  # the CA settings belong to httpfs, which the engine installs first too
+        connection.execute("INSTALL httpfs")
+        connection.execute("LOAD httpfs")
+    except duckdb.Error as exc:
+        pytest.skip(f"DuckDB's httpfs extension can't be installed here: {exc}")
     engine = DuckDbEngine(
         PolarisSettings(uri="https://gateway/api/catalog", ca_file="/ca.crt"),
         token_provider=lambda: "t",
