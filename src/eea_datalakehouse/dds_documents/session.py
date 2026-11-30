@@ -22,10 +22,12 @@ Connection details come from the kernel environment, as `%catalog` /
 ``_DREMIO_USER`` / ``_DREMIO_PWD`` (what `%ingest` reads), falling back to
 ``DREMIO_USERNAME`` / ``DREMIO_TOKEN`` (what `%catalog` reads).
 
-**`DDS_BASE_URL` comes from a `.env` file first.** When a `DdsSession` is
-built, it looks for `.env` in the notebook's working directory, then in each
+**`DDS_BASE_URL` comes from a `.env` file first** (on Dremio). When a `DdsSession`
+is built, it looks for `.env` in the notebook's working directory, then in each
 parent directory, and takes it from the first one found. Only when that `.env`
-doesn't set it does the kernel environment's value apply. Nothing else is read
+doesn't set it does the kernel environment's value apply. On Polaris it is the
+other way round — the kernel environment (in the stack's JupyterLab, the pod's
+own setting) first, a `.env` only when it isn't set. Nothing else is read
 from the file, and it never changes ``os.environ``. `dds_base_url()` shows
 which URL is in use and where it came from.
 """
@@ -342,10 +344,14 @@ class DdsSession:
         return self._controller
 
     def _resolve_url(self) -> tuple[str, str]:
-        """``(url, source)``: ``DDS_BASE_URL`` from the ``.env`` file, else the kernel env."""
+        """``(url, source)``: ``DDS_BASE_URL`` from the ``.env`` file, else the kernel env.
+        On Polaris the other way round: in the stack's JupyterLab the pod's own setting
+        is the one to use, and a ``.env`` lying in a folder only fills in a missing one."""
+        env = os.environ if self._env is None else self._env
+        if self._on_polaris() and env.get(ENV_BASE_URL):
+            return env[ENV_BASE_URL].rstrip("/"), "the kernel environment"
         if self._dotenv_url and self._dotenv_path is not None:
             return self._dotenv_url.rstrip("/"), str(self._dotenv_path)
-        env = os.environ if self._env is None else self._env
         if env.get(ENV_BASE_URL):
             return env[ENV_BASE_URL].rstrip("/"), "the kernel environment"
         where = f"{self._dotenv_path} has none and " if self._dotenv_path else "no .env found and "

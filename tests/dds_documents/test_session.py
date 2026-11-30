@@ -529,3 +529,18 @@ def test_polaris_without_a_keycloak_token() -> None:
 def test_documents_client_takes_one_identity() -> None:
     with pytest.raises(ValueError, match="either creds or keycloak_token"):
         DocumentsClient(DDS_URL)
+
+
+def test_on_polaris_the_kernel_environment_wins_over_a_dotenv(tmp_path: Path) -> None:
+    """In the stack's JupyterLab the pod's DDS_BASE_URL is the one to use; a .env lying
+    in a folder only fills in a missing one."""
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("DDS_BASE_URL=https://from-dotenv.test\n")
+    pod = {**POLARIS_ENV, "DDS_BASE_URL": "http://dds-server:8000"}
+    assert _session(POLARIS_DATASET, env=pod, dotenv_path=dotenv).dds_base_url() == (
+        "http://dds-server:8000  (from the kernel environment)"
+    )
+    without = {k: v for k, v in POLARIS_ENV.items() if k != "DDS_BASE_URL"}
+    assert _session(POLARIS_DATASET, env=without, dotenv_path=dotenv).dds_base_url() == (
+        f"https://from-dotenv.test  (from {dotenv})"
+    )

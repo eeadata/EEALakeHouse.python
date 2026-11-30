@@ -68,10 +68,13 @@ def polaris_catalog_name(environ: Mapping[str, str] | None = None) -> str:
 def lakehouse_ca_file(environ: Mapping[str, str] | None = None) -> str | None:
     """The CA certificate that signs the lakehouse's HTTPS endpoints (its gateway, Trino),
     when they use their own: ``LAKEHOUSE_CA_FILE``, else ``TRINO_CA_FILE`` (where the
-    stack mounts it in JupyterLab: ``/etc/lakehouse-ca/ca.crt``). None: the system's."""
+    stack mounts it in JupyterLab: ``/etc/lakehouse-ca/ca.crt``) — when that file is
+    there. None: the system's CAs (a path that is set but missing is not an error: the
+    same environment runs where the file isn't mounted)."""
     env = os.environ if environ is None else environ
     path = _get(env, "LAKEHOUSE_CA_FILE", "TRINO_CA_FILE")
-    return os.path.expanduser(path) if path else None
+    path = os.path.expanduser(path) if path else ""
+    return path if path and os.path.isfile(path) else None
 
 
 def tls_verify(ca_file: str | None) -> str | bool:

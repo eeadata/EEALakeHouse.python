@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from eea_datalakehouse.catalog.settings import (
@@ -145,19 +147,23 @@ def test_user_token() -> None:
     assert user_token({"KEYCLOAK_ACCESS_TOKEN": " jwt "}) == "jwt"
 
 
-def test_lakehouse_ca_file() -> None:
+def test_lakehouse_ca_file(tmp_path: Any) -> None:
     from eea_datalakehouse.catalog.settings import lakehouse_ca_file, tls_verify
 
+    a, b = tmp_path / "a.crt", tmp_path / "b.crt"
+    a.write_text("ca"), b.write_text("ca")
     assert lakehouse_ca_file({}) is None
-    assert lakehouse_ca_file({"TRINO_CA_FILE": "/etc/lakehouse-ca/ca.crt"}) == (
-        "/etc/lakehouse-ca/ca.crt"
-    )
-    assert lakehouse_ca_file({"LAKEHOUSE_CA_FILE": "/a.crt", "TRINO_CA_FILE": "/b.crt"}) == "/a.crt"
-    assert (
-        PolarisSettings.from_env(
-            {"POLARIS_URI": "https://g", "LAKEHOUSE_CA_FILE": "/a.crt"}
-        ).ca_file
-        == "/a.crt"
-    )
+    assert lakehouse_ca_file({"TRINO_CA_FILE": str(b)}) == str(b)
+    assert lakehouse_ca_file({"LAKEHOUSE_CA_FILE": str(a), "TRINO_CA_FILE": str(b)}) == str(a)
+    settings = PolarisSettings.from_env({"POLARIS_URI": "https://g", "LAKEHOUSE_CA_FILE": str(a)})
+    assert settings.ca_file == str(a)
     assert tls_verify(None) is True
-    assert tls_verify("/a.crt") == "/a.crt"
+    assert tls_verify(str(a)) == str(a)
+
+
+def test_a_ca_file_that_is_not_there_is_ignored() -> None:
+    """The JupyterLab pod sets TRINO_CA_FILE=/etc/lakehouse-ca/ca.crt; where that file
+    isn't mounted, the system's CAs apply rather than every connection failing."""
+    from eea_datalakehouse.catalog.settings import lakehouse_ca_file
+
+    assert lakehouse_ca_file({"TRINO_CA_FILE": "/nonexistent/ca.crt"}) is None

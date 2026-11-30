@@ -460,9 +460,13 @@ Iceberg REST catalog of the EEA Lakehouse stack (`eeadata/EEALakeHouse`,
 `POLARIS_URI` is set, else `dremio`, so a Dremio kernel keeps working
 unchanged). The commands, their arguments and `%%catalog` stay the same.
 
-**Settings.** The names the JupyterLab kernel receives; in brackets the
-`local-stack/.env` name read when the first is not set (see
-`debugger/.env.example` for all of them):
+**Settings.** In the stack's JupyterLab every setting and secret comes from the
+pod's environment — `POLARIS_URI`, `POLARIS_CATALOG`, `POLARIS_VENDED_CREDENTIALS`,
+`S3_ENDPOINT`, `DDS_BASE_URL`, `TRINO_CA_FILE`, and your Keycloak token in
+`KEYCLOAK_ACCESS_TOKEN` — so nothing needs configuring there, and a `.env` file never
+overrides them. Outside it (a laptop, `debugger/`), set them yourself. The names the
+JupyterLab kernel receives; in brackets the `local-stack/.env` name read when the first
+is not set (see `debugger/.env.example` for all of them):
 
 | Variable | Default | What |
 |---|---|---|

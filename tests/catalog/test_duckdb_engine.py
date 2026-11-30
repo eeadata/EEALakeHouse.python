@@ -216,3 +216,10 @@ def test_the_ca_reaches_the_cursors_streams_run_on() -> None:
         ).fetchall()
     )
     assert settings == {"ca_cert_file": "/ca.crt", "enable_server_cert_verification": "true"}
+
+
+def test_the_ca_is_left_alone_when_polaris_is_plain_http() -> None:
+    """In the stack's JupyterLab: Polaris is http://polaris:8181 and TRINO_CA_FILE is set
+    for Trino — DuckDB keeps its own CA bundle (it reads public HTTPS data too)."""
+    engine, _ = _engine(PolarisSettings(uri="http://polaris:8181/api/catalog", ca_file="/ca.crt"))
+    assert not any("ca_cert_file" in s for s in engine.setup_statements())

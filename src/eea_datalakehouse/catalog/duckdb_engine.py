@@ -164,8 +164,10 @@ class DuckDbEngine:
         """The secrets and the ATTACH that `connection` runs, in order."""
         settings = self._settings
         statements: list[str] = []
-        if settings.ca_file:
+        if settings.ca_file and settings.uri.startswith("https://"):
             # The stack's own CA (an HTTPS gateway in front of Polaris): trust it, and check.
+            # Only then: it replaces DuckDB's own CA bundle, and inside the stack's
+            # JupyterLab Polaris is plain HTTP while TRINO_CA_FILE is set for Trino.
             # GLOBAL: a plain SET holds for this session only, and the cursors streams run
             # on (%gpkg) would go without it. Global to this engine's own database only.
             statements.append(f"SET GLOBAL ca_cert_file = {quote_literal(settings.ca_file)}")
