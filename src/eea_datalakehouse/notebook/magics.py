@@ -345,7 +345,9 @@ _INGEST_HELP = [
         "Queue one folder ingest (see FolderIngest for what each argument means). "
         "upload_mode='proxy' when S3 is unreachable; csv_options={'delimiter': ';'}; "
         "table_definition={'columns': [{'name': 'value', 'type': 'DOUBLE'}]} for the column "
-        "types of a CSV/JSON table.",
+        "types of a CSV/JSON table. On Polaris: table_format='iceberg' (default; Parquet, CSV "
+        "or JSON loaded into an Iceberg table) or 'parquet' (the files kept as a read-only "
+        "table); conflict_mode 'fail', 'append' or 'replace'.",
     ),
     (
         "diagnose",
@@ -353,6 +355,11 @@ _INGEST_HELP = [
         "sizes, DDS's storage, and a dry run. Nothing is uploaded; the queue is kept.",
     ),
     ("commit", "Run every queued ingest in order; stops at the first failure."),
+    (
+        "promote",
+        "Polaris only, runs immediately: turn the read-only Parquet table at path into an "
+        "Iceberg table of the same name; its original files are removed.",
+    ),
 ]
 _SDI_HELP = [
     (
@@ -1074,7 +1081,7 @@ class EEALakehouseMagics(Magics):
             _print_help_table(IngestSession, _INGEST_HELP, "ingest")
             return None
         if self._ingest_session is None:
-            self._ingest_session = IngestSession()
+            self._ingest_session = IngestSession(catalog=self._polaris_catalog)
         result = _dispatch(
             self._ingest_session, line, self.shell.user_ns, "ingest", IngestSessionError
         )
@@ -1150,6 +1157,13 @@ class EEALakehouseMagics(Magics):
             for dds_path in result.paths:
                 _notify_dds_pushed(self.shell, dds_path)
         return None if result is _DISPATCH_FAILED else result
+
+    def _polaris_catalog(self) -> PolarisCatalog:
+        """`%catalog`'s Polaris catalog, for `%ingest` on Polaris — one connection for both."""
+        catalog = self._catalog_for_gpkg()
+        if not isinstance(catalog, PolarisCatalog):
+            raise RuntimeError("%catalog is not on Polaris (EEA_CATALOG_BACKEND)")
+        return catalog
 
     def _catalog_for_gpkg(self) -> CatalogBackend:
         """`%catalog`'s own Catalog, building its session if need be."""

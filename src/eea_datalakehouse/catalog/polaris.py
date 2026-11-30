@@ -632,15 +632,24 @@ class PolarisCatalog:
 
     def _columns(self, path: str) -> list[tuple[str, str]]:
         """``(name, DuckDB type)`` of every column the table or view at `path` returns."""
-        rows = self.engine.fetch_all(f"DESCRIBE SELECT * FROM {self.source_sql(path)}")
+        return self.columns_of(self.source_sql(path))
+
+    def columns_of(self, source: str) -> list[tuple[str, str]]:
+        """``(name, DuckDB type)`` of every column of ``SELECT * FROM <source>``."""
+        rows = self.engine.fetch_all(f"DESCRIBE SELECT * FROM {source}")
         return [(str(r["column_name"]), str(r["column_type"])) for r in rows]
 
     def iceberg_select(self, path: str) -> str:
-        """``SELECT …`` reading `path` with every column in a type an Iceberg table
-        can hold — nanosecond timestamps as microseconds, unsigned and small integers
-        widened, geometry as WKB, and so on (see `_iceberg_column`)."""
-        columns = self._columns(path)
-        source = self.source_sql(path)
+        """``SELECT …`` reading the table or view at `path` with every column in a
+        type an Iceberg table can hold (see `iceberg_select_from`)."""
+        return self.iceberg_select_from(self.source_sql(path))
+
+    def iceberg_select_from(self, source: str) -> str:
+        """``SELECT …`` reading `source` (anything that goes after ``FROM``) with
+        every column in a type an Iceberg table can hold — nanosecond timestamps as
+        microseconds, unsigned and small integers widened, geometry as WKB, and so
+        on (see `_iceberg_column`)."""
+        columns = self.columns_of(source)
         select = [_iceberg_column(name, kind) for name, kind in columns]
         if all(
             expr == quote_identifier(name) for expr, (name, _) in zip(select, columns, strict=True)
@@ -1038,4 +1047,3 @@ class PolarisCatalog:
                     + (f" ({rows} rows)" if rows is not None else "")
                 )
         return len(published), lambda: None
-

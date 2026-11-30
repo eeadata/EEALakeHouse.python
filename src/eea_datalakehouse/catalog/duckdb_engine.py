@@ -192,6 +192,29 @@ class DuckDbEngine:
         )
         return statements
 
+    def add_s3_secret(
+        self,
+        name: str,
+        scope: str,
+        *,
+        key_id: str,
+        secret: str,
+        session_token: str | None = None,
+    ) -> None:
+        """An S3 secret for URLs under `scope` only (``s3://bucket/prefix/``) — e.g.
+        a user's own temporary keys for files staged there. DuckDB uses the secret
+        whose scope matches a URL most specifically."""
+        settings = self._settings
+        scheme, _, host = settings.s3_endpoint.partition("://")
+        token = f"SESSION_TOKEN {quote_literal(session_token)}, " if session_token else ""
+        self.execute(
+            f"CREATE OR REPLACE SECRET {quote_identifier(name)} (TYPE s3, "
+            f"KEY_ID {quote_literal(key_id)}, SECRET {quote_literal(secret)}, {token}"
+            f"ENDPOINT {quote_literal(host or scheme)}, URL_STYLE 'path', "
+            f"USE_SSL {'true' if scheme == 'https' else 'false'}, "
+            f"REGION {quote_literal(settings.s3_region)}, SCOPE {quote_literal(scope)})"
+        )
+
     # -- queries --------------------------------------------------------------
 
     def _run(self, sql: str, query: Callable[[Any], Any] | None = None) -> Any:
