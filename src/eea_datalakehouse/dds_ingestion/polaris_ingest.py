@@ -487,8 +487,16 @@ class PolarisIngest:
                 else f"{self.namespace_location(plan.namespace)}/{plan.table}/"
             )
             creds = self._credentials()
-            self._store(creds).list(where)
-            report(True, "storage", f"{where} reachable ({creds.source} keys)")
+            store = self._store(creds)
+            if not store.bucket_exists(where):
+                report(
+                    False,
+                    "storage",
+                    f"the bucket of {where} does not exist (POLARIS_CATALOG_S3_BUCKET?)",
+                )
+            else:
+                store.list(where)
+                report(True, "storage", f"{where} reachable ({creds.source} keys)")
         except (CatalogOperationError, CatalogAuthError) as exc:
             report(False, "storage", str(exc))
         return ok

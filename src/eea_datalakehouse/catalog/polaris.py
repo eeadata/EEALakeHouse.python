@@ -489,7 +489,7 @@ class PolarisCatalog:
             for name in self.rest.list_views(namespace):
                 self.rest.drop_view(namespace, name)
             for name in self.rest.list_tables(namespace):
-                self.rest.drop_table(namespace, name)
+                self._drop_table(namespace, name)
             for name in self.rest.list_generic(namespace):
                 self.rest.drop_generic(namespace, name)
             self.rest.drop_namespace(namespace)
@@ -661,11 +661,23 @@ class PolarisCatalog:
         """Drop `name` in `namespace`, which is a `kind`: a table with its data
         files, a view, or a read-only Parquet table's registration (its files stay)."""
         if kind == "table":
-            self.rest.drop_table(namespace, name)
+            self._drop_table(namespace, name)
         elif kind == "view":
             self.rest.drop_view(namespace, name)
         else:
             self.rest.drop_generic(namespace, name)
+
+    def _drop_table(self, namespace: list[str], name: str) -> None:
+        """Drop an Iceberg table with its data files (purge). A caller Polaris doesn't
+        allow to purge (``DROP_TABLE_WITH_PURGE`` — e.g. a principal with
+        catalog_admin only) gets the table dropped from the catalog instead; its data
+        files then stay in the bucket."""
+        try:
+            self.rest.drop_table(namespace, name)
+        except CatalogAuthError as exc:
+            if "PURGE" not in str(exc).upper():
+                raise
+            self.rest.drop_table(namespace, name, purge=False)
 
     def _prepare_target(
         self,
@@ -750,7 +762,15 @@ class PolarisCatalog:
                 f"target {target!r} does not exist after the copy — the move did not complete"
             )
         namespace, name = self._split(source_path)
-        self._drop(namespace, name, source_kind)
+        try:
+            self._drop(namespace, name, source_kind)
+        except Exception as exc:
+            # The source stays, so the copy goes: a failed move leaves nothing new.
+            try:
+                self.drop_entry(target, idempotency_key=idempotency_key)
+            except Exception as cleanup_error:  # noqa: BLE001 — the original failure is raised
+                exc.add_note(f"the copy {target!r} could not be removed: {cleanup_error}")
+            raise
         return target
 
     def _source_entry(self, path: str) -> EntryType:

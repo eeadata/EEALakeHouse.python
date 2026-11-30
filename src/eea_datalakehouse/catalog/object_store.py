@@ -175,6 +175,15 @@ class ObjectStore:
         except OSError as exc:
             raise CatalogOperationError(f"could not upload {local.name} to {url}: {exc}") from exc
 
+    def bucket_exists(self, url: str) -> bool:
+        """Whether the bucket of `url` is there (listing a missing one finds nothing,
+        which can't be told from an empty folder)."""
+        bucket, _ = split_url(url)
+        try:
+            return bool(self._fs.get_file_info(bucket).type != pafs.FileType.NotFound)
+        except OSError as exc:
+            raise CatalogOperationError(f"could not check the bucket {bucket!r}: {exc}") from exc
+
     def list(self, prefix_url: str) -> list[StoredFile]:
         """Every file under the folder `prefix_url`, at any depth."""
         bucket, key = split_url(prefix_url)

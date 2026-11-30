@@ -77,7 +77,8 @@ class Engine(DuckDbEngine):
 @pytest.fixture
 def bucket(tmp_path: Path) -> Path:
     root = tmp_path / "s3"
-    root.mkdir()
+    for name in ("lake", "staging"):  # the buckets the tests use
+        (root / name).mkdir(parents=True)
     return root
 
 
@@ -220,7 +221,7 @@ def test_iceberg_append_and_replace(tmp_path: Path, bucket: Path) -> None:
     )
 
     assert _ingest(catalog, folder, bucket, conflict_mode="replace").run().action == "replaced"
-    assert ("drop_table", ("water", "bwd"), "a") in rest.calls
+    assert ("drop_table", ("water", "bwd"), "a", True) in rest.calls
 
 
 def test_existing_table_fails_before_any_upload(tmp_path: Path, bucket: Path) -> None:
@@ -486,3 +487,20 @@ def test_session_diagnose_on_polaris(
 def test_session_promote_is_polaris_only() -> None:
     with pytest.raises(IngestSessionError, match="promote is for the Polaris catalog"):
         IngestSession(env={}).promote("catalog.a.b")
+
+
+def test_diagnose_reports_a_missing_bucket(
+    tmp_path: Path,
+    bucket: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Found against the live stack: an empty listing of a missing bucket read as reachable."""
+    catalog, _, _ = _setup()
+    catalog._settings = PolarisSettings(  # noqa: SLF001
+        uri=SETTINGS.uri, s3_access_key="ak", s3_secret_key="sk", ingest_bucket="no_such_bucket"
+    )
+    session = _session(catalog, bucket, monkeypatch)
+    session.ingest(_folder(tmp_path), "water.bwd", data_format="parquet")
+    session.diagnose()
+    assert "✗ storage: the bucket of s3://no_such_bucket/" in capsys.readouterr().out

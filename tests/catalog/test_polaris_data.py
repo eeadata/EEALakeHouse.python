@@ -392,3 +392,41 @@ def test_session_data_move_and_create_view() -> None:
     assert rest.table_exists(["water", "bathing", "bwd", "draft"], "stations_old")
     assert not rest.table_exists(["water", "bathing", "bwd", "draft"], "stations")
     assert rest.view_exists(["water", "bathing", "bwd"], "stations_view")
+
+
+# -- found against the live stack ------------------------------------------------------------
+
+
+def test_a_refused_purge_drops_the_table_without_it() -> None:
+    """A principal with catalog_admin only may drop a table, but not purge its files."""
+    catalog, rest, _ = _setup()
+    rest.refuse_purge = True
+
+    catalog.datacopy(
+        f"{AREA}.draft.stations", f"{AREA}.draft.latest", overwrite=True, idempotency_key=K
+    )
+    catalog.datacopy(
+        f"{AREA}.draft.stations", f"{AREA}.draft.latest", overwrite=True, idempotency_key=K
+    )
+    catalog.deletetable(f"{AREA}.draft.latest", idempotency_key=K)
+
+    assert ("drop_table", ("water", "bathing", "bwd", "draft"), "latest", False) in rest.calls
+    assert not rest.table_exists(["water", "bathing", "bwd", "draft"], "latest")
+
+
+def test_other_refusals_are_not_retried_without_purge() -> None:
+    catalog, rest, _ = _setup()
+    rest.undroppable.add("stations")
+    with pytest.raises(CatalogOperationError, match="no permission to drop stations"):
+        catalog.deletetable(f"{AREA}.draft.stations", idempotency_key=K)
+
+
+def test_a_move_whose_source_cannot_be_dropped_leaves_no_copy() -> None:
+    catalog, rest, _ = _setup()
+    rest.undroppable.add("stations")
+
+    with pytest.raises(CatalogOperationError, match="no permission to drop stations"):
+        catalog.datamove(f"{AREA}.draft.stations", f"{AREA}.draft.moved", idempotency_key=K)
+
+    assert rest.table_exists(["water", "bathing", "bwd", "draft"], "stations")
+    assert not rest.table_exists(["water", "bathing", "bwd", "draft"], "moved")

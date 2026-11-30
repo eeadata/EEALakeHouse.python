@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from eea_datalakehouse.catalog.errors import CatalogAuthError
 from eea_datalakehouse.catalog.polaris_rest import PolarisHttpError, PolarisNotFoundError
 
 Key = tuple[str, ...]
@@ -49,6 +50,10 @@ class FakePolarisRest:
         self.generic: dict[tuple[Key, str], dict[str, Any]] = {}
         self.calls: list[tuple[Any, ...]] = []
         self.closed = False
+        # Like a principal with catalog_admin only: Polaris refuses DROP_TABLE_WITH_PURGE.
+        self.refuse_purge = False
+        # Table names whose drop fails (any mode).
+        self.undroppable: set[str] = set()
 
     # -- building a catalog for a test -------------------------------------
 
@@ -182,7 +187,14 @@ class FakePolarisRest:
         return {"properties": dict(entry.properties), **entry.metadata}
 
     def drop_table(self, namespace: Sequence[str], name: str, *, purge: bool = True) -> None:
-        self.calls.append(("drop_table", tuple(namespace), name))
+        if purge and self.refuse_purge:
+            raise CatalogAuthError(
+                "no permission for this in Polaris: Principal 'root' is not authorized for op "
+                "DROP_TABLE_WITH_PURGE"
+            )
+        if name in self.undroppable:
+            raise CatalogAuthError(f"no permission to drop {name}")
+        self.calls.append(("drop_table", tuple(namespace), name, purge))
         if self.tables.pop((tuple(namespace), name), None) is None:
             raise PolarisNotFoundError(f"Table does not exist: {name}")
 
