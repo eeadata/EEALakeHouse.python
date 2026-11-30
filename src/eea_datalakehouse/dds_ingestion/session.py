@@ -30,15 +30,20 @@ ingest; this is a client-side queue of possibly many.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..catalog.polaris import PolarisCatalog
+from ..catalog.settings import PolarisSettings, backend_name
 from .client import IngestClient
 from .credentials import DremioCreds
 from .folder import DEFAULT_PARALLELISM, FolderIngest, IngestOutcome, IngestStateError
 from .models import DataFormat, Intent, TableDefinition, UploadMode
+from .polaris_ingest import PolarisIngest, PolarisIngestOutcome, TableFormat
+from .polaris_ingest import promote as polaris_promote
 
 
 class IngestSessionError(RuntimeError):
@@ -59,7 +64,7 @@ class IngestCommitError(IngestSessionError):
         *,
         failed_index: int,
         original_error: Exception,
-        succeeded: list[IngestOutcome],
+        succeeded: list[IngestOutcome | PolarisIngestOutcome],
     ) -> None:
         super().__init__(message)
         self.failed_index = failed_index
@@ -71,7 +76,24 @@ class IngestCommitError(IngestSessionError):
 class IngestCommitReport:
     """What a successful `commit()` actually did, in order."""
 
-    outcomes: list[IngestOutcome] = field(default_factory=list)
+    # `IngestOutcome` on Dremio, `PolarisIngestOutcome` on Polaris.
+    outcomes: list[IngestOutcome | PolarisIngestOutcome] = field(default_factory=list)
+
+
+# The Document Service pipeline's own options, with their defaults: on Polaris a
+# queued ingest that changed one is told it was ignored.
+_DDS_ONLY_DEFAULTS: dict[str, Any] = {
+    "intent": "read_only",
+    "parallelism": DEFAULT_PARALLELISM,
+    "multipart": None,
+    "upload_mode": "auto",
+    "table_definition": None,
+}
+
+
+def _dremio_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """A queued ingest's options for `FolderIngest` — without the Polaris-only ones."""
+    return {key: value for key, value in kwargs.items() if key != "table_format"}
 
 
 @dataclass
@@ -103,11 +125,78 @@ class IngestSession:
         client: IngestClient | None = None,
         base_url: str | None = None,
         creds: DremioCreds | None = None,
+        catalog: Callable[[], PolarisCatalog] | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
+        """On Polaris (``EEA_CATALOG_BACKEND``, see `catalog.settings`) the ingests
+        run with `PolarisIngest` against `catalog()` — by default one built from the
+        kernel environment — instead of through the Document Service."""
         self._client = client
         self._base_url = base_url
         self._creds = creds
+        self._catalog_factory = catalog
+        self._polaris_catalog: PolarisCatalog | None = None
+        self._env = env
         self._pending: list[_QueuedIngest] = []
+
+    def _on_polaris(self) -> bool:
+        return backend_name(os.environ if self._env is None else self._env) == "polaris"
+
+    def _catalog(self) -> PolarisCatalog:
+        if self._polaris_catalog is None:
+            if self._catalog_factory is not None:
+                self._polaris_catalog = self._catalog_factory()
+            else:
+                env = os.environ if self._env is None else self._env
+                self._polaris_catalog = PolarisCatalog(PolarisSettings.from_env(env))
+        return self._polaris_catalog
+
+    def _polaris_job(
+        self, item: _QueuedIngest, *, show_progress: bool | None = None
+    ) -> PolarisIngest:
+        """The queued ingest as a `PolarisIngest`; options only the Document
+        Service pipeline has are noted as ignored."""
+        kwargs = dict(item.kwargs)
+        ignored = [
+            f"{name}={kwargs[name]!r}"
+            for name, default in _DDS_ONLY_DEFAULTS.items()
+            if kwargs.get(name, default) != default
+        ]
+        notes = (
+            [f"ignored on Polaris (Document Service options): {', '.join(ignored)}"]
+            if ignored
+            else []
+        )
+        return PolarisIngest(
+            item.folder,
+            item.target_catalog_path,
+            data_format=item.data_format,
+            catalog=self._catalog(),
+            table_format=kwargs.get("table_format", "iceberg"),
+            conflict_mode=kwargs.get("conflict_mode", "fail"),
+            table_name=kwargs.get("table_name"),
+            sub_path=kwargs.get("sub_path"),
+            csv_options=kwargs.get("csv_options"),
+            json_options=kwargs.get("json_options"),
+            cleanup_on_failure=kwargs.get("cleanup_on_failure", False),
+            show_progress=kwargs.get("show_progress", True)
+            if show_progress is None
+            else show_progress,
+            notes=notes,
+        )
+
+    def promote(self, path: str) -> PolarisIngestOutcome:
+        """Polaris only: turn the read-only Parquet table at `path` (an ingest with
+        ``table_format="parquet"``) into an Iceberg table of the same name, in place —
+        its rows are loaded into Iceberg and its original files removed. Runs now,
+        not at `commit()`. `path` is a full ``%catalog`` path
+        (``eea_lakehouse.<domain>.….<table>``)."""
+        if not self._on_polaris():
+            raise IngestSessionError(
+                "promote is for the Polaris catalog (EEA_CATALOG_BACKEND=polaris); on Dremio, "
+                "ingest with intent='editable' instead"
+            )
+        return polaris_promote(self._catalog(), path)
 
     def __repr__(self) -> str:
         return f"IngestSession(pending={len(self._pending)})"
@@ -130,6 +219,7 @@ class IngestSession:
         csv_options: Mapping[str, Any] | None = None,
         json_options: Mapping[str, Any] | None = None,
         upload_mode: UploadMode = "auto",
+        table_format: TableFormat = "iceberg",
     ) -> IngestSession:
         """Queue one folder ingest — see `FolderIngest` for what each argument
         means. No `idempotency_key` here: unlike the catalog side, a queued
@@ -148,6 +238,16 @@ class IngestSession:
 
         With `cleanup_on_failure=True`, `commit(retry=True)` uploads a cleaned-up
         ingest again under a new session (see `FolderIngest.retry`).
+
+        On Polaris the files go to the catalog's object store and `table_format`
+        decides the table (see `polaris_ingest`): ``"iceberg"`` (the default) loads
+        them into an Iceberg table — Parquet, CSV or JSON — and ``"parquet"`` keeps
+        Parquet files as a read-only table (`promote` converts it later).
+        `conflict_mode` is ``"fail"``, ``"append"`` or ``"replace"``; `sub_path`
+        is for ``"parquet"``. `intent`, `parallelism`, `multipart`, `upload_mode`
+        and `table_definition` belong to the Document Service pipeline and are
+        ignored there (the commit report's notes say so). On Dremio,
+        `table_format` is ignored and `intent` decides.
         `FolderIngest`'s `infer_schema` is left out on purpose: turning
         inference off only makes DDS ask for the columns, which
         `table_definition` gives anyway."""
@@ -169,6 +269,7 @@ class IngestSession:
                     "csv_options": csv_options,
                     "json_options": json_options,
                     "upload_mode": upload_mode,
+                    "table_format": table_format,
                 },
             )
         )
@@ -183,6 +284,14 @@ class IngestSession:
         if not self._pending:
             print("nothing queued — queue an ingest(...) first, then diagnose")
             return
+        if self._on_polaris():
+            for item in self._pending:
+                print(f"{item.describe()} (Polaris):")
+                try:
+                    self._polaris_job(item, show_progress=True).diagnose()
+                except (OSError, ValueError, RuntimeError) as exc:
+                    print(f"✗ cannot check it: {exc}")
+            return
         for item in self._pending:
             print(f"{item.describe()}:")
             try:
@@ -193,7 +302,7 @@ class IngestSession:
                     client=self._client,
                     base_url=self._base_url,
                     creds=self._creds,
-                    **{**item.kwargs, "show_progress": True},  # the lines are the point
+                    **{**_dremio_kwargs(item.kwargs), "show_progress": True},  # the lines matter
                 )
             except (OSError, ValueError, RuntimeError) as exc:
                 # A missing folder or credential is itself the finding.
@@ -217,8 +326,21 @@ class IngestSession:
 
         The queue is cleared either way.
         """
-        succeeded: list[IngestOutcome] = []
+        succeeded: list[IngestOutcome | PolarisIngestOutcome] = []
         pending, self._pending = self._pending, []
+        if self._on_polaris():
+            for index, item in enumerate(pending):
+                try:
+                    succeeded.append(self._polaris_job(item).run())
+                except Exception as exc:
+                    raise IngestCommitError(
+                        f"{item.describe()} failed ({exc}); {len(succeeded)} earlier ingest(s) "
+                        "in this batch already committed and CANNOT be undone",
+                        failed_index=index,
+                        original_error=exc,
+                        succeeded=succeeded,
+                    ) from exc
+            return IngestCommitReport(outcomes=succeeded)
         for index, item in enumerate(pending):
             job = FolderIngest(
                 item.folder,
@@ -227,7 +349,7 @@ class IngestSession:
                 client=self._client,
                 base_url=self._base_url,
                 creds=self._creds,
-                **item.kwargs,
+                **_dremio_kwargs(item.kwargs),
             )
             try:
                 outcome = self._run_with_retry(job, retry=retry, max_retries=max_retries)
