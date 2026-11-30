@@ -333,6 +333,15 @@ class PolarisIngest:
         bucket = settings.ingest_bucket or split_url(self.namespace_location(namespace))[0]
         return f"s3://{bucket}/{settings.ingest_prefix}/{user}/{run}/{table}/"
 
+    def _remove_staging(self, store: ObjectStore, staging: str) -> None:
+        """Remove this run's staging folder — files and folder markers — and the folders
+        above it that are left empty, up to the staging area's root ``_ingestion/``
+        (kept while another run still stages there)."""
+        prefix = f"/{self._catalog.settings.ingest_prefix}/"
+        root = staging[: staging.index(prefix) + len(prefix)] if prefix in staging else staging
+        run_folder = staging.rstrip("/").rsplit("/", 1)[0]  # <…>/_ingestion/<run> (or <user>/<run>)
+        store.remove_folder(run_folder, up_to=root)
+
     def _run_iceberg(self, plan: _Plan) -> PolarisIngestOutcome:
         catalog, engine = self._catalog, self._catalog.engine
         target = catalog.path_of([*plan.namespace, plan.table])
@@ -372,14 +381,14 @@ class PolarisIngest:
         except Exception as exc:
             if self.cleanup_on_failure:
                 try:
-                    store.delete(urls)
+                    self._remove_staging(store, staging)
                 except CatalogOperationError as cleanup_error:
                     exc.add_note(f"the staged files could not be removed: {cleanup_error}")
             elif urls:
                 exc.add_note(f"the uploaded files are kept at {staging} (cleanup_on_failure=False)")
             raise
         try:
-            store.delete(urls)
+            self._remove_staging(store, staging)
         except CatalogOperationError as exc:
             self._notes.append(f"the staged files at {staging} could not be removed: {exc}")
         return PolarisIngestOutcome(

@@ -555,3 +555,54 @@ def test_a_bucket_the_keys_may_not_inspect_counts_as_there() -> None:
 
     store = ObjectStore(SETTINGS, S3Credentials("a", "b"), filesystem=Refusing())
     assert store.bucket_exists("s3://lakehouse/x/") is True
+
+
+def _entries(root: Path) -> list[str]:
+    """Every file and folder under `root` (an empty folder is what S3 keeps as a marker)."""
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+
+
+def _own_keys(job: PolarisIngest) -> PolarisIngest:
+    job._credentials = lambda: S3Credentials("uak", "usk", "ust", source="sts")  # type: ignore[method-assign]  # noqa: SLF001
+    return job
+
+
+def test_a_completed_ingest_leaves_nothing_under_ingestion(tmp_path: Path, bucket: Path) -> None:
+    """Found against the live stack: the staged files went, but their folders stayed —
+    pyarrow writes an empty marker for a folder whose last file is deleted."""
+    catalog, _, _ = _setup()
+
+    _own_keys(_ingest(catalog, _folder(tmp_path), bucket)).run()  # staged inside the namespace
+    _ingest(catalog, _folder(tmp_path), bucket, table_name="b").run()  # the shared staging area
+
+    assert [e for e in _entries(bucket) if "_ingestion" in e] == []
+    assert (bucket / "lake/catalog/water/bwd").is_dir()  # the namespace's own folder stays
+
+
+def test_another_runs_staging_is_left_alone(tmp_path: Path, bucket: Path) -> None:
+    catalog, _, _ = _setup()
+    other = bucket / "lake/catalog/water/bwd/_ingestion/someone-20261130T000000Z-abcdef/t/x.parquet"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"in progress")
+
+    _own_keys(_ingest(catalog, _folder(tmp_path), bucket)).run()
+
+    assert [e for e in _entries(bucket) if "_ingestion" in e] == [
+        "lake/catalog/water/bwd/_ingestion",
+        "lake/catalog/water/bwd/_ingestion/someone-20261130T000000Z-abcdef",
+        "lake/catalog/water/bwd/_ingestion/someone-20261130T000000Z-abcdef/t",
+        "lake/catalog/water/bwd/_ingestion/someone-20261130T000000Z-abcdef/t/x.parquet",
+    ]
+
+
+def test_cleanup_on_failure_leaves_no_folders_either(tmp_path: Path, bucket: Path) -> None:
+    catalog, _, _ = _setup(fail_on="CREATE TABLE")
+    with pytest.raises(CatalogOperationError, match="boom"):
+        _ingest(catalog, _folder(tmp_path), bucket, cleanup_on_failure=True).run()
+    assert [e for e in _entries(bucket) if "_ingestion" in e] == []
+
+
+def test_remove_folder_refuses_a_stop_that_is_not_a_parent(bucket: Path) -> None:
+    store = _store(bucket)(S3Credentials("a", "b"))
+    with pytest.raises(ValueError, match="is not a parent"):
+        store.remove_folder("s3://lake/a/b", up_to="s3://lake/x")

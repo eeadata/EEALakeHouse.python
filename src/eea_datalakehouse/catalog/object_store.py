@@ -209,6 +209,33 @@ class ObjectStore:
             key=lambda f: f.url,
         )
 
+    def remove_folder(self, folder_url: str, *, up_to: str | None = None) -> None:
+        """Delete the folder `folder_url` with everything in it, then each parent that
+        is left empty, up to and including `up_to` (a parent of it).
+
+        Deleting files one by one is not enough on S3: pyarrow keeps a "folder" in
+        existence by writing an empty marker object for it when its last file goes,
+        so a staging area would leave its folders behind."""
+        current = folder_url.rstrip("/")
+        stop = up_to.rstrip("/") if up_to else current
+        if current != stop and not current.startswith(f"{stop}/"):
+            raise ValueError(f"{up_to!r} is not a parent of {folder_url!r}")
+        while True:
+            bucket, key = split_url(current)
+            if not key:
+                return  # never the bucket itself
+            if current != folder_url.rstrip("/") and self.list(f"{current}/"):
+                return  # something else is still there (another run's staging)
+            try:
+                self._fs.delete_dir(f"{bucket}/{key}")
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise CatalogOperationError(f"could not delete {current}/: {exc}") from exc
+            if current == stop:
+                return
+            current = current.rsplit("/", 1)[0]
+
     def delete(self, urls: Sequence[str]) -> None:
         for url in urls:
             bucket, key = split_url(url)
