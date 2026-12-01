@@ -26,11 +26,11 @@ from pathlib import Path
 
 import pyproj
 
-from ..catalog.client import Catalog
+from ..catalog.backend import CatalogBackend
 from ..catalog.errors import CatalogOperationError, EngineStartingError
 from ..dds_documents.paths import path_segments
 from ..session_utils import check_arg_types, friendly_errors
-from .controller import DEFAULT_WORKERS, DremioSource, GpkgController, GpkgReport
+from .controller import DEFAULT_WORKERS, GpkgController, GpkgReport, open_source
 
 GPKG_SUFFIX = ".gpkg"
 
@@ -58,7 +58,7 @@ class GpkgSession:
 
     ``resolve_path(path)`` turns the ``path`` argument into a catalog path:
     ``None`` means the current `%catalog` context. ``catalog()`` returns the
-    :class:`~eea_datalakehouse.catalog.Catalog` to read with; ``controller``
+    catalog (Dremio or Polaris — see `open_source`) to read with; ``controller``
     replaces the one built over it for each export (tests).
     """
 
@@ -66,7 +66,7 @@ class GpkgSession:
         self,
         *,
         resolve_path: Callable[[str | None], str | None] | None = None,
-        catalog: Callable[[], Catalog] | None = None,
+        catalog: Callable[[], CatalogBackend] | None = None,
         controller: GpkgController | None = None,
     ) -> None:
         self._resolve_path_fn = resolve_path or (lambda path: path)
@@ -116,9 +116,9 @@ class GpkgSession:
         if self._controller is not None:
             return self._controller.export(catalog_path, output, **options)  # type: ignore[arg-type]
         if self._catalog is None:
-            raise RuntimeError("no Dremio catalog to read from")
-        # One pool of Flight channels per export, closed when it ends.
-        with DremioSource(self._catalog()) as source:
+            raise RuntimeError("no catalog to read from")
+        # One source per export (on Dremio a pool of Flight channels), closed when it ends.
+        with open_source(self._catalog()) as source:
             return GpkgController(source).export(catalog_path, output, **options)  # type: ignore[arg-type]
 
     # -- internals --------------------------------------------------------

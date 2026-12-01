@@ -93,7 +93,6 @@ from __future__ import annotations
 
 import ast
 import inspect
-import os
 import re
 from html import escape as _escape
 from typing import Any
@@ -102,7 +101,14 @@ from IPython.core.magic import Magics, cell_magic, line_magic, magics_class
 from IPython.display import HTML, display
 
 from ..catalog import Catalog
+from ..catalog.backend import CatalogBackend
+from ..catalog.polaris import PolarisCatalog
 from ..catalog.session import CatalogSession, CatalogSessionError
+from ..catalog.settings import (
+    DremioSettings,
+    PolarisSettings,
+    backend_name,
+)
 from ..dds_documents.controller import DdsFolder, PushReport, closest_folder, valid_folders_hint
 from ..dds_documents.session import DdsSession, DdsSessionError
 from ..dds_ingestion.session import IngestSession, IngestSessionError
@@ -174,13 +180,14 @@ _CATALOG_HELP = [
         "use",
         "Set the current path for every call after this one; path must be a whole, "
         "absolute path — never relative to the current context, unlike every other "
-        "verb's path/source_path/target_path. None or '' resets it to 'catalog' (the "
-        "root). Raises if path doesn't exist in the catalog. See %%catalog to set it "
-        "once at the top of a cell.",
+        "verb's path/source_path/target_path. None or '' resets it to the root ('catalog' "
+        "on Dremio, 'eea_lakehouse' on Polaris). Raises if path doesn't exist in the "
+        "catalog. See %%catalog to set it once at the top of a cell.",
     ),
     (
         "get_context",
-        "Show the current path. A new session starts at 'catalog' (the root); "
+        "Show the current path. A new session starts at the root ('catalog' on Dremio, "
+        "'eea_lakehouse' on Polaris); "
         "use(None)/use('') reset back to it too — None only after an explicit "
         "set_context(None).",
     ),
@@ -254,7 +261,11 @@ _CATALOG_HELP = [
         'by existing fields, in order: a list for every view (partition_by=["year", "country"]), '
         'or a dict for each view\'s own, keyed by its path below the Area '
         '(partition_by={"eu_sdg.monitoringsites": ["year"]}; views left out are not '
-        "partitioned). A field a view doesn't have raises at once, when publish is called.",
+        "partitioned). A field a view doesn't have raises at once, when publish is called. "
+        "On Polaris each #public view goes through the Document Service into the public "
+        "store at <namespace path>/<view>/ (DDS_BASE_URL; you must be a publisher): not all "
+        "or nothing — an error names the views already published — and partition_by / "
+        "overwrite=False are not available.",
     ),
     # -- table ----------------------------------------------------------------
     (
@@ -262,7 +273,8 @@ _CATALOG_HELP = [
         "Show every table/view under path as a JSON array of {type, name} — type TABLE or "
         "VIEW, name the full dot-separated path: its own, then every child folder's, at any "
         "depth — walked folder by folder "
-        "through Dremio's catalog API, no SQL. path may use '.' or '/' separators. "
+        "through the catalog's own API (Dremio's or Polaris'), no SQL. "
+        "path may use '.' or '/' separators. "
         "path may be omitted to list the current context itself — raises "
         "CatalogSessionError if none is set. Raises CatalogOperationError if path "
         "doesn't exist.",
@@ -307,7 +319,8 @@ _CATALOG_HELP = [
     (
         "set_tags",
         'Replace a path\'s tag set. tags: a list of strings, e.g. ["reviewed"]. Tables/views '
-        "only — raises CatalogOperationError otherwise.",
+        "only — raises CatalogOperationError otherwise. On Polaris folders take tags too, and "
+        "tags are kept lower case without '#' ('#public' and 'public' are the same tag).",
     ),
     (
         "delete_tags",
@@ -339,7 +352,9 @@ _INGEST_HELP = [
         "Queue one folder ingest (see FolderIngest for what each argument means). "
         "upload_mode='proxy' when S3 is unreachable; csv_options={'delimiter': ';'}; "
         "table_definition={'columns': [{'name': 'value', 'type': 'DOUBLE'}]} for the column "
-        "types of a CSV/JSON table.",
+        "types of a CSV/JSON table. On Polaris: table_format='iceberg' (default; Parquet, CSV "
+        "or JSON loaded into an Iceberg table) or 'parquet' (the files kept as a read-only "
+        "table); conflict_mode 'fail', 'append' or 'replace'.",
     ),
     (
         "diagnose",
@@ -347,6 +362,11 @@ _INGEST_HELP = [
         "sizes, DDS's storage, and a dry run. Nothing is uploaded; the queue is kept.",
     ),
     ("commit", "Run every queued ingest in order; stops at the first failure."),
+    (
+        "promote",
+        "Polaris only, runs immediately: turn the read-only Parquet table at path into an "
+        "Iceberg table of the same name; its original files are removed.",
+    ),
 ]
 _SDI_HELP = [
     (
@@ -472,7 +492,10 @@ _DDS_HELP_NOTE = (
     "\n"
     "Environment: DDS_BASE_URL — read from the first .env found in the notebook's folder or "
     "a parent when %dds starts, else from the kernel environment — and a Dremio identity: "
-    "_DREMIO_USER/_DREMIO_PWD (as %ingest) or DREMIO_USERNAME/DREMIO_TOKEN (as %catalog)."
+    "_DREMIO_USER/_DREMIO_PWD (as %ingest) or DREMIO_USERNAME/DREMIO_TOKEN (as %catalog). "
+    "On Polaris (EEA_CATALOG_BACKEND=polaris) your Keycloak sign-in (KEYCLOAK_ACCESS_TOKEN) "
+    "instead, and the folder is the namespace's path without the catalog name: "
+    "eea_lakehouse.water.bwd is stored under water/bwd/."
 )
 # Folder names usable bare on a %dds line: `%dds push(METADATA, ...)`. They
 # win over a notebook variable of the same name, since folder must be one of
@@ -557,8 +580,9 @@ _GPKG_HELP = [
         '(["stations", "sub.areas"]); default all, at any depth. limit caps the rows per table. '
         'srid reprojects every layer (3035 or "EPSG:3035"); default: each keeps its own CRS. '
         "filename / output_dir default to <dataset>.gpkg in the notebook's folder; overwrite=True "
-        "(default) replaces an existing file. workers tables are streamed from Dremio at once, "
-        "each over its own Arrow Flight channel.",
+        "(default) replaces an existing file. workers tables are streamed at once, each over "
+        "its own Arrow Flight channel — from Dremio, or on Polaris from the EEA Lakehouse "
+        "Arrow Flight gateway (FLIGHT_HOST), else from this kernel's DuckDB.",
     ),
 ]
 _GPKG_HELP_NOTE = (
@@ -588,20 +612,22 @@ _GPKG_HELP_NOTE = (
     "    report = %gpkg export()\n"
     "    %dds push(DELIVERABLES, report)\n"
     "\n"
-    "Reads with %catalog's connection: DREMIO_BASE_URL / DREMIO_TOKEN. Written with sqlite3, "
+    "Reads with %catalog's connection: DREMIO_BASE_URL / DREMIO_TOKEN on Dremio; on Polaris "
+    "the listing comes from Polaris and the rows from the Arrow Flight gateway "
+    "(FLIGHT_HOST / FLIGHT_HOST_PORT, as you: KEYCLOAK_ACCESS_TOKEN) — or, with FLIGHT_HOST "
+    "empty, from this kernel's DuckDB, signed in as %catalog is. Written with sqlite3, "
     "shapely and pyproj (no GDAL)."
 )
 
 
 def _build_catalog_session() -> CatalogSession:
-    base_url = os.environ.get("DREMIO_BASE_URL")
-    token = os.environ.get("DREMIO_TOKEN")
-    username = os.environ.get("DREMIO_USERNAME")
-    if not base_url or not token:
-        raise RuntimeError(
-            "%catalog needs DREMIO_BASE_URL and DREMIO_TOKEN set in the kernel environment"
-        )
-    return CatalogSession(Catalog(base_url, token, username=username))
+    """A `CatalogSession` on the backend `EEA_CATALOG_BACKEND` names (see
+    `catalog.settings`) — a `SettingsError` (a `RuntimeError`) names whatever
+    variable is missing."""
+    if backend_name() == "polaris":
+        return CatalogSession(PolarisCatalog(PolarisSettings.from_env()))
+    dremio = DremioSettings.from_env()
+    return CatalogSession(Catalog(dremio.base_url, dremio.token, username=dremio.username))
 
 
 def _build_sdi_session() -> SdiSession:
@@ -649,12 +675,17 @@ _HELP_TABLE_CODE_STYLE = _HELP_TABLE_CELL_STYLE + " font-family:monospace; white
 # since it applies across every path/source_path/target_path. %ingest help
 # has no equivalent note.
 _CATALOG_HELP_NOTE = (
+    "Backend: Dremio or Polaris, picked by EEA_CATALOG_BACKEND (unset: Polaris when "
+    "POLARIS_URI is set). On Polaris paths start with the catalog's name (POLARIS_CATALOG, "
+    "'eea_lakehouse'), a folder is a namespace, and you are signed in with your Keycloak token "
+    "(KEYCLOAK_ACCESS_TOKEN; else POLARIS_CLIENT_ID/POLARIS_CLIENT_SECRET).\n"
     "A new session's context starts at 'catalog' (the root source), not empty — "
     "use(None)/use('') reset back to it too; only set_context(None) clears it to no "
     "context at all.\n"
     "Every path/source_path/target_path (except use's own) is either absolute or "
     "relative to the current context, once one is set:\n"
-    "  - starts with 'catalog.' (this deployment's one real root source) -> always "
+    "  - starts with 'catalog.' (this deployment's one real root source; 'eea_lakehouse.' "
+    "on Polaris) -> always "
     "absolute, used exactly as given, never appended to the context\n"
     "  - '.' or './' alone -> the context itself, exactly as get_context() shows it\n"
     "  - '../' (or a bare '..'), optionally chained ('../../') -> walks up that many "
@@ -1069,7 +1100,7 @@ class EEALakehouseMagics(Magics):
             _print_help_table(IngestSession, _INGEST_HELP, "ingest")
             return None
         if self._ingest_session is None:
-            self._ingest_session = IngestSession()
+            self._ingest_session = IngestSession(catalog=self._polaris_catalog)
         result = _dispatch(
             self._ingest_session, line, self.shell.user_ns, "ingest", IngestSessionError
         )
@@ -1146,7 +1177,14 @@ class EEALakehouseMagics(Magics):
                 _notify_dds_pushed(self.shell, dds_path)
         return None if result is _DISPATCH_FAILED else result
 
-    def _catalog_for_gpkg(self) -> Catalog:
+    def _polaris_catalog(self) -> PolarisCatalog:
+        """`%catalog`'s Polaris catalog, for `%ingest` on Polaris — one connection for both."""
+        catalog = self._catalog_for_gpkg()
+        if not isinstance(catalog, PolarisCatalog):
+            raise RuntimeError("%catalog is not on Polaris (EEA_CATALOG_BACKEND)")
+        return catalog
+
+    def _catalog_for_gpkg(self) -> CatalogBackend:
         """`%catalog`'s own Catalog, building its session if need be."""
         if self._catalog_session is None:
             self._catalog_session = _build_catalog_session()  # raises without credentials

@@ -25,3 +25,11 @@ def data_folder(tmp_path: Path) -> Path:
     (tmp_path / "meta.json").write_text("{}")
     (tmp_path / "readme.txt").write_text("ignore me")
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def _dremio_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise ingest through the Document Service (Dremio): keep a
+    developer's own Polaris variables (which would switch the backend) out of them."""
+    monkeypatch.delenv("EEA_CATALOG_BACKEND", raising=False)
+    monkeypatch.delenv("POLARIS_URI", raising=False)
