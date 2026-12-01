@@ -37,6 +37,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import pandas as pd
+
 from . import operations
 from .backend import CatalogBackend
 from .dremio_publish import PUBLIC_ROOT
@@ -1354,6 +1356,24 @@ class CatalogSession:
         return CatalogListing(
             self._catalog.list_dataset_kinds(path)
         )
+
+    def search(self, query: str, *, kind: str | None = None, limit: int = 50) -> pd.DataFrame:
+        """Find tables, views, folders, databases and Parquet tables by their names, tags,
+        display names, descriptions, columns and wiki pages: one row per hit, best first,
+        as far as you may read them. Answered immediately — not queued.
+
+        `query`: words (each matching by prefix, all of them somewhere), ``"exact phrase"``,
+        ``#tag`` (exactly that tag), ``in:path`` (under that path), ``kind:table`` (view,
+        namespace, database, parquet) and ``col:name`` (a column). `kind` and `limit`
+        narrow it further. Columns: ``path`` (full, to pass on to other calls), ``kind``,
+        ``display_name``, ``description``, ``tags``, ``matched`` (``tag``, ``column`` or
+        ``wiki`` when not by its name) with its ``snippet``, and ``restricted`` (a folder
+        you may see exists but not open). Polaris only."""
+        hits = self._catalog.search(query, kind=kind, limit=limit)
+        return pd.DataFrame(hits, columns=[
+            "path", "kind", "display_name", "description", "tags", "matched", "snippet",
+            "restricted",
+        ])
 
     def schema(self, path: str) -> TableInfo:
         """The column schema and row count of `path` (see

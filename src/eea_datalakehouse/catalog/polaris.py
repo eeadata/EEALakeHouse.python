@@ -22,6 +22,7 @@ from typing import Any, Literal
 from . import operations
 from .backend import Partitions, PublishOutcome
 from .dds_public import PublicDataClient
+from .dds_search import CatalogSearchClient
 from .duckdb_engine import DuckDbEngine, quote_identifier, quote_literal
 from .errors import CatalogAuthError, CatalogOperationError
 from .layout import NOT_PUBLISHED, PUBLIC_TAG
@@ -211,11 +212,13 @@ class PolarisCatalog:
         rest: PolarisRestClient | None = None,
         engine: DuckDbEngine | None = None,
         public: PublicDataClient | None = None,
+        searcher: CatalogSearchClient | None = None,
     ) -> None:
         self._settings = settings
         self.rest = rest or PolarisRestClient(settings)
         self.engine = engine or DuckDbEngine(settings)
         self._public = public
+        self._searcher = searcher
 
     def __repr__(self) -> str:
         return f"PolarisCatalog(uri={self._settings.uri!r}, catalog={self.root!r})"
@@ -233,6 +236,34 @@ class PolarisCatalog:
         self.rest.close()
         if self._public is not None:
             self._public.close()
+        if self._searcher is not None:
+            self._searcher.close()
+
+    # -- search -----------------------------------------------------------------
+    # Through the Document Service's catalog index, which holds every namespace's and
+    # table's names, tags, descriptions, columns and wiki pages, and answers as the user.
+
+    def search(
+        self, query: str, *, kind: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        if self._searcher is None:
+            self._searcher = CatalogSearchClient(
+                self._settings.dds_base_url, verify=tls_verify(self._settings.ca_file)
+            )
+        out = []
+        for hit in self._searcher.search(query, kind=kind, limit=limit):
+            match = hit.get("match") or {}
+            out.append({
+                "path": ".".join([self.root, *hit.get("path", [])]),
+                "kind": hit.get("kind"),
+                "display_name": hit.get("display_name") or "",
+                "description": hit.get("comment") or "",
+                "tags": list(hit.get("tags") or []),
+                "matched": match.get("field") or "",
+                "snippet": match.get("snippet") or "",
+                "restricted": bool(hit.get("restricted")),
+            })
+        return out
 
     # -- paths ----------------------------------------------------------------
 

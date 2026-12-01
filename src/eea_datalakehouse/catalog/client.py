@@ -39,6 +39,7 @@ import pyarrow as pa
 
 from . import dremio_publish, foldertree, operations, retry_state
 from .backend import Partitions, PublishOutcome
+from .errors import CatalogOperationError
 from .foldertree import FolderTransferReport, FolderTree, ProgressCallback
 from .operations import CatalogEntry, TableInfo, VersionResult, ViewDefinition
 from .rest import CatalogRestClient
@@ -259,6 +260,15 @@ class Catalog:
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+    def search(
+        self, query: str, *, kind: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Not on Dremio: catalog search is the Polaris stack's (the Document Service's index)."""
+        raise CatalogOperationError(
+            "search is available on the Polaris catalog only (the Document Service's index); "
+            "on Dremio, use the Dremio catalog panel's search"
+        )
 
     def close(self) -> None:
         """Dispose the underlying Flight/REST session(s). Idempotent."""
