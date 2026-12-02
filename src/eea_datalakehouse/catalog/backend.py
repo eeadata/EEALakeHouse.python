@@ -43,6 +43,12 @@ class CatalogBackend(Protocol):
 
     def close(self) -> None: ...
 
+    def search(self, query: str, *, kind: str | None, limit: int) -> list[dict[str, Any]]:
+        """Ranked hits for `query` across the catalog's names, tags, descriptions, columns
+        and wiki pages, as far as the caller may read them: ``{"path": full path, "kind",
+        "display_name", "description", "tags", "matched", "snippet", "restricted"}``."""
+        ...
+
     # -- what is where --------------------------------------------------------
 
     def exists(self, path: str) -> bool:

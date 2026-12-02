@@ -280,6 +280,14 @@ _CATALOG_HELP = [
         "doesn't exist.",
     ),
     (
+        "search",
+        "Find tables, views, folders, databases and Parquet tables by name, tags, display "
+        "name, description, columns and wiki: a DataFrame, best first, with what matched. "
+        'query: words (by prefix, all must match), "exact phrase", #tag, in:path, '
+        "kind:table|view|namespace|database|parquet, col:name; kind= and limit= (50) too. "
+        "Only what you may read. Polaris only (the Document Service's index, DDS_BASE_URL).",
+    ),
+    (
         "schema",
         "Show path's column schema and row count (never fetches the actual rows). path "
         "must be a table or view — raises CatalogOperationError otherwise, or if path "

@@ -414,6 +414,134 @@ def test_a_refused_purge_drops_the_table_without_it() -> None:
     assert not rest.table_exists(["water", "bathing", "bwd", "draft"], "latest")
 
 
+class FakeStore:
+    """Records the folders removed; `fail` makes removing one raise."""
+
+    def __init__(self, fail: str | None = None) -> None:
+        self.removed: list[str] = []
+        self.fail = fail
+
+    def remove_folder(self, folder_url: str, *, up_to: str | None = None) -> None:
+        if self.fail:
+            raise CatalogOperationError(self.fail)
+        self.removed.append(folder_url)
+
+
+DRAFT_LOCATION = "s3://lakehouse/catalog/water/bathing/bwd/draft"
+
+
+def _located(store: FakeStore, table_location: str) -> tuple[PolarisCatalog, FakePolarisRest]:
+    rest = _bwd()
+    rest.namespaces[("water", "bathing", "bwd", "draft")]["location"] = DRAFT_LOCATION
+    rest.tables[(("water", "bathing", "bwd", "draft"), "stations")].metadata["location"] = (
+        table_location
+    )
+    engine = CatalogEngine(rest)
+    catalog = PolarisCatalog(
+        SETTINGS, rest=cast(PolarisRestClient, rest), engine=engine, store=cast(Any, store)
+    )
+    return catalog, rest
+
+
+@pytest.mark.parametrize("refuse_purge", [False, True])
+def test_a_dropped_table_takes_its_folder_with_it(refuse_purge: bool) -> None:
+    """Purged or not by Polaris, the table's own folder goes from the object store."""
+    store = FakeStore()
+    catalog, rest = _located(store, f"{DRAFT_LOCATION}/stations")
+    rest.refuse_purge = refuse_purge
+
+    catalog.deletetable(f"{AREA}.draft.stations", idempotency_key=K)
+
+    assert not rest.table_exists(["water", "bathing", "bwd", "draft"], "stations")
+    assert store.removed == [f"{DRAFT_LOCATION}/stations/"]
+
+
+@pytest.mark.parametrize(
+    "location",
+    [DRAFT_LOCATION, "s3://lakehouse/catalog/water/bathing/elsewhere/stations", ""],
+)
+def test_files_outside_the_namespace_folder_are_left_alone(location: str) -> None:
+    """A table on its namespace's folder itself, somewhere else, or with no location."""
+    store = FakeStore()
+    catalog, rest = _located(store, location)
+
+    catalog.deletetable(f"{AREA}.draft.stations", idempotency_key=K)
+
+    assert not rest.table_exists(["water", "bathing", "bwd", "draft"], "stations")
+    assert store.removed == []
+
+
+def test_a_dropped_parquet_table_takes_its_folder_with_it() -> None:
+    store = FakeStore()
+    catalog, rest = _located(store, f"{DRAFT_LOCATION}/stations")
+    rest.add_parquet("water.bathing.bwd.draft.raw", location=f"{DRAFT_LOCATION}/raw/")
+
+    catalog.deletetable(f"{AREA}.draft.raw", idempotency_key=K)
+
+    assert (("water", "bathing", "bwd", "draft"), "raw") not in rest.generic
+    assert store.removed == [f"{DRAFT_LOCATION}/raw/"]
+
+
+def test_a_cascade_purges_every_folder_inside() -> None:
+    """Tables, Parquet tables and each namespace's own folder (plain files included),
+    deepest first; never the folder above the one deleted."""
+    base = "s3://lakehouse/catalog/water/bathing/bwd"
+    rest = (
+        FakePolarisRest()
+        .add_namespace("water", "bathing", "bwd", location=base)
+        .add_namespace("water", "bathing", "bwd", "draft", location=f"{base}/draft")
+        .add_namespace("water", "bathing", "bwd", "draft", "sub", location=f"{base}/draft/sub")
+        .add_table("water.bathing.bwd.draft.stations", {"location": f"{base}/draft/stations"})
+        .add_table("water.bathing.bwd.draft.sub.t", {"location": f"{base}/draft/sub/t"})
+        .add_parquet("water.bathing.bwd.draft.raw", location=f"{base}/draft/raw/")
+        .add_view("water.bathing.bwd.draft.latest")
+    )
+    store = FakeStore()
+    catalog = PolarisCatalog(
+        SETTINGS,
+        rest=cast(PolarisRestClient, rest),
+        engine=CatalogEngine(rest),
+        store=cast(Any, store),
+    )
+
+    catalog.deletefolder(f"{AREA}.draft", cascade=True, idempotency_key=K)
+
+    assert not rest.namespace_exists(["water", "bathing", "bwd", "draft"])
+    assert rest.namespace_exists(["water", "bathing", "bwd"])
+    assert store.removed == [
+        f"{base}/draft/sub/t/",
+        f"{base}/draft/sub/",
+        f"{base}/draft/stations/",
+        f"{base}/draft/raw/",
+        f"{base}/draft/",
+    ]
+
+
+def test_a_cascade_never_removes_a_top_level_folder() -> None:
+    rest = FakePolarisRest().add_namespace("water", location="s3://lakehouse/catalog/water")
+    store = FakeStore()
+    catalog = PolarisCatalog(
+        SETTINGS,
+        rest=cast(PolarisRestClient, rest),
+        engine=CatalogEngine(rest),
+        store=cast(Any, store),
+    )
+
+    catalog.deletefolder("eea_lakehouse.water", cascade=True, idempotency_key=K)
+
+    assert not rest.namespace_exists(["water"])
+    assert store.removed == []
+
+
+def test_files_that_cannot_be_deleted_are_reported() -> None:
+    store = FakeStore(fail="access denied")
+    catalog, rest = _located(store, f"{DRAFT_LOCATION}/stations")
+
+    with pytest.raises(CatalogOperationError, match="dropped from the catalog, but its files"):
+        catalog.deletetable(f"{AREA}.draft.stations", idempotency_key=K)
+    assert not rest.table_exists(["water", "bathing", "bwd", "draft"], "stations")
+
+
 def test_other_refusals_are_not_retried_without_purge() -> None:
     catalog, rest, _ = _setup()
     rest.undroppable.add("stations")

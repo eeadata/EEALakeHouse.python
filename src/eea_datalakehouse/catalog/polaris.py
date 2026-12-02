@@ -22,9 +22,11 @@ from typing import Any, Literal
 from . import operations
 from .backend import Partitions, PublishOutcome
 from .dds_public import PublicDataClient
+from .dds_search import CatalogSearchClient
 from .duckdb_engine import DuckDbEngine, quote_identifier, quote_literal
 from .errors import CatalogAuthError, CatalogOperationError
 from .layout import NOT_PUBLISHED, PUBLIC_TAG
+from .object_store import ObjectStore, s3_credentials
 from .operations import TableInfo, VersionResult
 from .polaris_rest import PARQUET_FORMAT, PolarisHttpError, PolarisRestClient
 from .settings import PolarisSettings, tls_verify
@@ -211,11 +213,15 @@ class PolarisCatalog:
         rest: PolarisRestClient | None = None,
         engine: DuckDbEngine | None = None,
         public: PublicDataClient | None = None,
+        searcher: CatalogSearchClient | None = None,
+        store: ObjectStore | None = None,
     ) -> None:
         self._settings = settings
         self.rest = rest or PolarisRestClient(settings)
         self.engine = engine or DuckDbEngine(settings)
         self._public = public
+        self._searcher = searcher
+        self._store = store  # made on first use: only dropping a table needs it
 
     def __repr__(self) -> str:
         return f"PolarisCatalog(uri={self._settings.uri!r}, catalog={self.root!r})"
@@ -233,6 +239,34 @@ class PolarisCatalog:
         self.rest.close()
         if self._public is not None:
             self._public.close()
+        if self._searcher is not None:
+            self._searcher.close()
+
+    # -- search -----------------------------------------------------------------
+    # Through the Document Service's catalog index, which holds every namespace's and
+    # table's names, tags, descriptions, columns and wiki pages, and answers as the user.
+
+    def search(
+        self, query: str, *, kind: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        if self._searcher is None:
+            self._searcher = CatalogSearchClient(
+                self._settings.dds_base_url, verify=tls_verify(self._settings.ca_file)
+            )
+        out = []
+        for hit in self._searcher.search(query, kind=kind, limit=limit):
+            match = hit.get("match") or {}
+            out.append({
+                "path": ".".join([self.root, *hit.get("path", [])]),
+                "kind": hit.get("kind"),
+                "display_name": hit.get("display_name") or "",
+                "description": hit.get("comment") or "",
+                "tags": list(hit.get("tags") or []),
+                "matched": match.get("field") or "",
+                "snippet": match.get("snippet") or "",
+                "restricted": bool(hit.get("restricted")),
+            })
+        return out
 
     # -- paths ----------------------------------------------------------------
 
@@ -461,9 +495,12 @@ class PolarisCatalog:
 
     def deletefolder(self, path: str, *, cascade: bool = False, idempotency_key: str) -> None:
         """Delete the namespace `path`; one that is already gone is not an error.
-        Without `cascade` it must be empty. With it, every table (its data files
-        too), view, read-only Parquet table (the catalog entry — its files stay in
-        the bucket) and sub-namespace inside goes first, deepest first."""
+        Without `cascade` it must be empty. With it, everything inside is purged,
+        deepest first: every view, table and read-only Parquet table (each with its
+        folder of files), registered database and sub-namespace, and then each
+        namespace's own folder in the object store with whatever else is in it (plain
+        files, leftovers). A folder is only deleted when it lies inside its parent
+        namespace's folder — a top-level namespace's never is, nor anything outside."""
         parts = self.parts(path)
         if not parts:
             raise CatalogOperationError(f"{path!r} is the catalog itself and can't be deleted")
@@ -479,11 +516,17 @@ class PolarisCatalog:
                     ) from exc
                 raise
             return
+        # Every namespace's folder, read before anything goes (a child's guard is its
+        # parent's folder, and the parent is dropped after it).
+        locations: dict[tuple[str, ...], str] = {}
+        if len(parts) > 1:
+            locations[tuple(parts[:-1])] = self._namespace_location(parts[:-1])
         order: list[list[str]] = []
         pending = [parts]
         while pending:
             namespace = pending.pop()
             order.append(namespace)
+            locations[tuple(namespace)] = self._namespace_location(namespace)
             pending.extend(self.rest.list_namespaces(namespace))
         for namespace in sorted(order, key=len, reverse=True):
             for name in self.rest.list_views(namespace):
@@ -491,8 +534,16 @@ class PolarisCatalog:
             for name in self.rest.list_tables(namespace):
                 self._drop_table(namespace, name)
             for name in self.rest.list_generic(namespace):
-                self.rest.drop_generic(namespace, name)
+                self._drop_generic(namespace, name)
             self.rest.drop_namespace(namespace)
+            self._remove_folder(
+                locations[tuple(namespace)],
+                locations.get(tuple(namespace[:-1]), ""),
+                what=self.path_of(namespace),
+            )
+
+    def _namespace_location(self, namespace: Sequence[str]) -> str:
+        return str(self.rest.namespace_properties(list(namespace)).get("location") or "")
 
     # -- wiki ------------------------------------------------------------------------
 
@@ -658,26 +709,67 @@ class PolarisCatalog:
         return f"SELECT {', '.join(select)} FROM {source}"
 
     def _drop(self, namespace: list[str], name: str, kind: EntryType) -> None:
-        """Drop `name` in `namespace`, which is a `kind`: a table with its data
-        files, a view, or a read-only Parquet table's registration (its files stay)."""
+        """Drop `name` in `namespace`, which is a `kind`, purged: a table or a read-only
+        Parquet table with its folder of files, or a view."""
         if kind == "table":
             self._drop_table(namespace, name)
         elif kind == "view":
             self.rest.drop_view(namespace, name)
         else:
-            self.rest.drop_generic(namespace, name)
+            self._drop_generic(namespace, name)
+
+    def _drop_generic(self, namespace: list[str], name: str) -> None:
+        """Drop a generic table: a read-only Parquet table goes with its folder of
+        files (see `_purge`); a registered database has none."""
+        entry = self.rest.load_generic(namespace, name)
+        self.rest.drop_generic(namespace, name)
+        if entry.get("format") == PARQUET_FORMAT:
+            self._purge(namespace, name, str(entry.get("base-location") or ""))
 
     def _drop_table(self, namespace: list[str], name: str) -> None:
-        """Drop an Iceberg table with its data files (purge). A caller Polaris doesn't
-        allow to purge (``DROP_TABLE_WITH_PURGE`` — e.g. a principal with
-        catalog_admin only) gets the table dropped from the catalog instead; its data
-        files then stay in the bucket."""
+        """Drop an Iceberg table from the catalog, then delete its folder (data and
+        metadata files) from the object store.
+
+        Polaris is asked to purge the files too, but that is only a cleanup task it runs
+        later, and a caller it doesn't let purge (``DROP_TABLE_WITH_PURGE`` — e.g. a
+        principal with catalog_admin only) gets a plain drop that leaves them all. So
+        the folder is removed here either way, with the caller's own object-store keys —
+        only when it lies inside the namespace's own folder, so a table registered on
+        some shared location never takes other files with it."""
+        location = str(self.rest.load_table(namespace, name).get("location") or "")
         try:
             self.rest.drop_table(namespace, name)
         except CatalogAuthError as exc:
             if "PURGE" not in str(exc).upper():
                 raise
             self.rest.drop_table(namespace, name, purge=False)
+        self._purge(namespace, name, location)
+
+    def _purge(self, namespace: list[str], name: str, location: str) -> None:
+        """Delete the folder `location` of the dropped `name` from the object store,
+        when it lies strictly inside `namespace`'s own folder."""
+        base = str(self.rest.namespace_properties(namespace).get("location") or "")
+        self._remove_folder(location, base, what=self.path_of([*namespace, name]))
+
+    def _remove_folder(self, folder: str, parent: str, *, what: str) -> None:
+        """Delete `folder` with everything in it, but only when it is strictly inside
+        `parent` (so never a bucket, the catalog's root or someone else's location);
+        `what` (just dropped from the catalog) names it in the error."""
+        folder, parent = folder.rstrip("/"), parent.rstrip("/")
+        if not folder or not parent or not folder.startswith(f"{parent}/"):
+            return
+        try:
+            self._object_store().remove_folder(f"{folder}/")
+        except (CatalogAuthError, CatalogOperationError) as exc:
+            raise CatalogOperationError(
+                f"{what!r} was dropped from the catalog, but its files in {folder}/ could "
+                f"not be deleted: {exc}"
+            ) from exc
+
+    def _object_store(self) -> ObjectStore:
+        if self._store is None:
+            self._store = ObjectStore(self._settings, s3_credentials(self._settings))
+        return self._store
 
     def _prepare_target(
         self,
